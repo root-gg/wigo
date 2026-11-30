@@ -20,7 +20,13 @@ jobs:
   release:
     name: "Release"
     runs-on: "ubuntu-latest"
-    if: github.event.workflow_run.conclusion == 'success'
+    # The branch filter matches a fork's master too : only a push to this
+    # repository releases.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'master' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     steps:
       - uses: actions/checkout@v7
         with:
@@ -31,9 +37,22 @@ jobs:
 
       - name: "Looking for a version to release"
         id: "version"
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
+
+          if ! git merge-base --is-ancestor "$HEAD_SHA" origin/master ; then
+            echo "$HEAD_SHA is not on master, nothing to release"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           version="$(cat VERSION)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ; then
+            echo "VERSION is not a version number : $version"
+            exit 1
+          fi
           tag="v$version"
 
           if git rev-parse -q --verify "refs/tags/$tag" > /dev/null ; then
@@ -51,6 +70,8 @@ jobs:
         if: steps.version.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
 
@@ -58,7 +79,7 @@ jobs:
           # uploads a build record of its own, and that one does not extract --
           # "zip: not a valid zip file" -- which failed the whole release for an
           # artifact it never wanted.
-          gh run download "${{ github.event.workflow_run.id }}" --name artifact --dir artifacts
+          gh run download "$RUN_ID" --name artifact --dir artifacts
 
           mkdir debs
           find artifacts -name '*.deb' -exec mv {} debs/ \;
@@ -66,7 +87,7 @@ jobs:
 
           # One package per architecture, named after the version being released
           for arch in amd64 armhf arm64 ; do
-            test -f "debs/wigo-${{ steps.version.outputs.version }}-$arch.deb"
+            test -f "debs/wigo-$VERSION-$arch.deb"
           done
 
       # Multi-arch, built from the tag being released. armhf is left out : the
@@ -105,16 +126,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG: ${{ steps.version.outputs.tag }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
-          tag="${{ steps.version.outputs.tag }}"
+          tag="$TAG"
 
           .github/scripts/release-notes.sh "$tag" > notes.md
           cat notes.md
 
           # This creates the tag on the commit the CI has built
           gh release create "$tag" \
-            --target "${{ github.event.workflow_run.head_sha }}" \
+            --target "$HEAD_SHA" \
             --title "Wigo $tag" \
             --notes-file notes.md \
             debs/*.deb

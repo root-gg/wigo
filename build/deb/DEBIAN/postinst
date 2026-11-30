@@ -16,12 +16,18 @@ EXAMPLEPROBES300=( smart check_ntp packages-apt )
 # Fixing logrotate permissions
 chown root:root /etc/logrotate.d/wigo
 
-# Copy config file if not present on system
+# Copy config file if not present on system. It holds the API and remote
+# credentials, so others never get to read it ; the group is left to the admin.
 if [ ! -e /etc/wigo/wigo.conf ] ; then
-    cp $WIGOPATH/etc/wigo.conf.sample /etc/wigo/wigo.conf
+    install -m 0640 -o root -g root $WIGOPATH/etc/wigo.conf.sample /etc/wigo/wigo.conf
     echo "Config file /etc/wigo/wigo.conf created"
 else
-    echo "Config file /etc/wigo.conf already exists. Not overriding it.."
+    echo "Config file /etc/wigo/wigo.conf already exists. Not overriding it.."
+    if [ -n "$(find /etc/wigo/wigo.conf -maxdepth 0 -perm /o=rwx)" ] ; then
+        chmod o-rwx /etc/wigo/wigo.conf
+        echo "Config file /etc/wigo/wigo.conf is no longer readable by other users"
+        echo "  give a group access to it for non-root users of wigocli : chgrp <group> /etc/wigo/wigo.conf"
+    fi
 fi
 
 # Copying probes config files if not present

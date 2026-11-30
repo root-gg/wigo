@@ -54,6 +54,8 @@ func TestTheReturnPathCannotLeaveThisHost(t *testing.T) {
 		"http://evil.example.com/x": "/",
 		"javascript:alert(1)":       "/",
 		"evil.example.com":          "/",
+		`/\evil.example.com`:        "/",
+		`/\/evil.example.com`:       "/",
 	}
 
 	for next, expected := range cases {

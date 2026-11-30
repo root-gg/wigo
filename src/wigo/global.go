@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"errors"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -51,6 +50,9 @@ type Wigo struct {
 
 	push       *PushServer
 	LastUpdate int64
+
+	// A stand-in for a host not heard of since this wigo started
+	stub bool
 }
 
 var Version = "##VERSION##"
@@ -130,16 +132,6 @@ func NewWigo(config *Config) (this *Wigo, err error) {
 }
 
 func InitWigo() (err error) {
-	// Clean temporary files
-	removeFunc := func(path string, f os.FileInfo, err error) (e error) {
-		if strings.HasSuffix(path, ".wigo") {
-			os.Remove(path)
-		}
-		return
-	}
-
-	filepath.Walk("/tmp", removeFunc)
-
 	// Args
 	usage := fmt.Sprintf(`wigo %s
 
@@ -166,7 +158,12 @@ Options:
 		}
 	}
 
-	LocalWigo, err = NewWigo(NewConfig(configFile))
+	loaded, err := LoadConfig(configFile)
+	if err != nil {
+		return err
+	}
+
+	LocalWigo, err = NewWigo(loaded)
 	if err != nil {
 		return err
 	}
@@ -179,6 +176,10 @@ Options:
 	// Test probes directory
 	_, err = os.Stat(config.Global.ProbesDirectory)
 	if err != nil {
+		return err
+	}
+
+	if err = prepareProbesStateDirectory(config.Global.ProbesStatePath()); err != nil {
 		return err
 	}
 
@@ -224,7 +225,7 @@ Options:
 		log.Fatalf("Fail to create table in sqlite database : %s\n", err)
 	}
 
-	_, err = LocalWigo.sqlLiteConn.Exec(createApiTokensTable)
+	err = prepareApiTokensTable(LocalWigo.sqlLiteConn)
 	if err != nil {
 		log.Fatalf("Fail to create table in sqlite database : %s\n", err)
 	}
@@ -292,25 +293,27 @@ Options:
 	// UP / DOWN
 	go func() {
 		for {
-			now := time.Now().Unix()
-			for item := range LocalWigo.RemoteWigos.IterBuffered() {
-				host := item.Val.(*Wigo)
-				if host.LastUpdate < now-int64(config.Global.AliveTimeout) {
-					if host.IsAlive {
-						host.Down()
-					}
-				} else {
-					if !host.IsAlive {
-						host.Up()
-					}
-				}
-			}
-
+			checkRemotesAlive(time.Now().Unix(), int64(config.Global.AliveTimeout))
 			time.Sleep(time.Second)
 		}
 	}()
 
 	return nil
+}
+
+// checkRemotesAlive is one pass of the UP / DOWN loop
+func checkRemotesAlive(now int64, aliveTimeout int64) {
+	for item := range LocalWigo.RemoteWigos.IterBuffered() {
+		host := item.Val.(*Wigo)
+		stale := host.LastUpdate < now-aliveTimeout
+
+		// An answer waiting behind another remote's merge is still an answer
+		if stale && host.IsAlive && !mergePending(item.Key) {
+			host.Down()
+		} else if !stale && !host.IsAlive {
+			host.Up()
+		}
+	}
 }
 
 // Factory
@@ -331,12 +334,17 @@ func NewWigoFromJson(ba []byte, checkRemotesDepth int) (this *Wigo, e error) {
 		return nil, err
 	}
 
+	// Sent by another machine : anything below may be missing
+	budget := maxRemoteTreeSize
+	if err := this.checkTree(&budget); err != nil {
+		return nil, err
+	}
+
 	if checkRemotesDepth != 0 {
 		this = this.EraseRemoteWigos(checkRemotesDepth)
 	}
 
 	this.SetParentHostsInProbes()
-	this.LocalHost.SetParentWigo(this)
 
 	// For backward compatibility
 	if this.Hostname == "" {
@@ -344,6 +352,52 @@ func NewWigoFromJson(ba []byte, checkRemotesDepth int) (this *Wigo, e error) {
 	}
 
 	return
+}
+
+// Hosts and probes one remote's answer may carry. Its merge runs under the
+// global lock and writes a row per changed probe, so it has to stay bounded.
+const maxRemoteTreeSize = 100000
+
+// checkTree refuses a decoded tree with a missing host or a null entry, or more
+// than budget hosts and probes, and links every host to its wigo, nested ones
+// included.
+func (this *Wigo) checkTree(budget *int) error {
+	if this == nil || this.LocalHost == nil {
+		return errors.New("not a wigo : no LocalHost")
+	}
+
+	// Null is what an older wigo may send for an empty map
+	if this.LocalHost.Probes == nil {
+		this.LocalHost.Probes = NewConcurrentMapProbes()
+	}
+	if this.RemoteWigos == nil {
+		this.RemoteWigos = NewConcurrentMapWigos()
+	}
+	// Left without shards when the value was not an object
+	if len(this.LocalHost.Probes.ConcurrentMap) == 0 || len(this.RemoteWigos.ConcurrentMap) == 0 {
+		return fmt.Errorf("wigo %q : Probes or RemoteWigos is not an object", this.Hostname)
+	}
+
+	if *budget -= 1 + this.LocalHost.Probes.Count(); *budget < 0 {
+		return fmt.Errorf("more than %d hosts and probes in one answer", maxRemoteTreeSize)
+	}
+
+	this.LocalHost.SetParentWigo(this)
+
+	for item := range this.LocalHost.Probes.IterBuffered() {
+		if probe, ok := item.Val.(*ProbeResult); !ok || probe == nil {
+			return fmt.Errorf("wigo %q : probe %q is null", this.Hostname, item.Key)
+		}
+	}
+
+	for item := range this.RemoteWigos.IterBuffered() {
+		remote, _ := item.Val.(*Wigo)
+		if err := remote.checkTree(budget); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // Status setters
@@ -463,7 +517,139 @@ func (this *Wigo) Deduplicate(remoteWigo *Wigo) (err error) {
 	return
 }
 
-func (this *Wigo) AddOrUpdateRemoteWigo(remoteWigo *Wigo) {
+// hostnamesIn maps the name of every host of a tree to its uuid
+func hostnamesIn(root *Wigo, into map[string]string) {
+	if root.GetHostname() != "" {
+		into[root.GetHostname()] = root.Uuid
+	}
+	for item := range root.RemoteWigos.IterBuffered() {
+		hostnamesIn(item.Val.(*Wigo), into)
+	}
+}
+
+// claimHostnames keeps one host per name. Alerting state is keyed by name, so
+// a second host using it would count towards, or mute, the first one's.
+// A tree whose top host takes a held name is refused, nested hosts that do are
+// dropped. A stand-in never heard of since start gives way to a live host.
+func (this *Wigo) claimHostnames(remoteWigo *Wigo) bool {
+	name := remoteWigo.GetHostname()
+
+	for item := range this.RemoteWigos.IterBuffered() {
+		other := item.Val.(*Wigo)
+		if item.Key != remoteWigo.Uuid && other.stub && name != "" && other.GetHostname() == name {
+			log.Printf("Remote wigo %q takes the name %q from wigo %s, not heard of since start", remoteWigo.Uuid, name, item.Key)
+			this.RemoteWigos.Remove(item.Key)
+		}
+	}
+
+	// The host itself, polled or pushing, wins over a copy nested elsewhere
+	if remoteWigo.Uuid != "" {
+		for item := range this.RemoteWigos.IterBuffered() {
+			if item.Key != remoteWigo.Uuid {
+				removeNestedUuid(item.Val.(*Wigo), remoteWigo.Uuid)
+			}
+		}
+	}
+
+	held := map[string]string{this.GetHostname(): this.Uuid}
+	for item := range this.RemoteWigos.IterBuffered() {
+		if item.Key != remoteWigo.Uuid {
+			hostnamesIn(item.Val.(*Wigo), held)
+		}
+	}
+
+	if holder, taken := held[name]; taken && holder != remoteWigo.Uuid {
+		log.Printf("Remote wigo %q reports the name %q, already used by wigo %s. Discarding. "+
+			"If that host was reinstalled, remove the old one.", remoteWigo.Uuid, name, holder)
+		return false
+	}
+	if name != "" {
+		held[name] = remoteWigo.Uuid
+	}
+
+	dropNestedNameClashes(remoteWigo, held)
+
+	return true
+}
+
+func removeNestedUuid(parent *Wigo, uuid string) {
+	for item := range parent.RemoteWigos.IterBuffered() {
+		if item.Key == uuid {
+			log.Printf("Wigo %s is watched directly, dropping the copy nested under %q", uuid, parent.GetHostname())
+			parent.RemoteWigos.Remove(item.Key)
+			continue
+		}
+		removeNestedUuid(item.Val.(*Wigo), uuid)
+	}
+}
+
+// dropNestedNameClashes drops a nested host whose name is already taken, even
+// by its own uuid elsewhere : a copy could vouch for a parent it invented.
+// Alive and recently updated hosts are kept first, so the choice is stable.
+func dropNestedNameClashes(parent *Wigo, held map[string]string) {
+	nested := make([]*Wigo, 0, parent.RemoteWigos.Count())
+	for item := range parent.RemoteWigos.IterBuffered() {
+		nested = append(nested, item.Val.(*Wigo))
+	}
+	sort.SliceStable(nested, func(i, j int) bool {
+		if nested[i].IsAlive != nested[j].IsAlive {
+			return nested[i].IsAlive
+		}
+		if nested[i].LastUpdate != nested[j].LastUpdate {
+			return nested[i].LastUpdate > nested[j].LastUpdate
+		}
+		return nested[i].Uuid < nested[j].Uuid
+	})
+
+	for _, host := range nested {
+		name := host.GetHostname()
+
+		if holder, taken := held[name]; taken && name != "" {
+			log.Printf("Remote wigo %q reports a host named %q, already used by wigo %s. Discarding it.",
+				parent.GetHostname(), name, holder)
+			parent.RemoteWigos.Remove(host.Uuid)
+			continue
+		}
+		if name != "" {
+			held[name] = host.Uuid
+		}
+	}
+
+	for _, host := range nested {
+		if _, kept := parent.RemoteWigos.Get(host.Uuid); kept {
+			dropNestedNameClashes(host, held)
+		}
+	}
+}
+
+// Answers waiting for or inside AddOrUpdateRemoteWigo, by uuid
+var pendingMerges = struct {
+	sync.Mutex
+	byUuid map[string]int
+}{byUuid: make(map[string]int)}
+
+func markMergePending(uuid string, delta int) {
+	pendingMerges.Lock()
+	defer pendingMerges.Unlock()
+
+	if pendingMerges.byUuid[uuid] += delta; pendingMerges.byUuid[uuid] <= 0 {
+		delete(pendingMerges.byUuid, uuid)
+	}
+}
+
+func mergePending(uuid string) bool {
+	pendingMerges.Lock()
+	defer pendingMerges.Unlock()
+
+	return pendingMerges.byUuid[uuid] > 0
+}
+
+// AddOrUpdateRemoteWigo merges the state a remote sent, and reports whether it
+// was accepted.
+func (this *Wigo) AddOrUpdateRemoteWigo(remoteWigo *Wigo) bool {
+
+	markMergePending(remoteWigo.Uuid, 1)
+	defer markMergePending(remoteWigo.Uuid, -1)
 
 	this.Lock()
 	defer this.Unlock()
@@ -471,18 +657,21 @@ func (this *Wigo) AddOrUpdateRemoteWigo(remoteWigo *Wigo) {
 	// Test if remote is not me :D
 	if remoteWigo.Uuid != "" && this.Uuid == remoteWigo.Uuid {
 		log.Printf("Try to add a remote wigo %s with same uuid as me.. Discarding..", remoteWigo.GetHostname())
-		return
+		return false
 	}
 	if err := this.Deduplicate(remoteWigo); err != nil {
 		log.Println(err)
-		return
+		return false
+	}
+	if !this.claimHostnames(remoteWigo) {
+		return false
 	}
 
+	// Whether a remote answers is for this wigo to say, never the remote
+	remoteWigo.IsAlive = true
 	if tmp, ok := this.RemoteWigos.Get(remoteWigo.Uuid); ok {
 		oldWigo := tmp.(*Wigo)
-		if !oldWigo.IsAlive {
-			remoteWigo.IsAlive = false
-		}
+		remoteWigo.IsAlive = oldWigo.IsAlive
 		this.CompareTwoWigosAndRaiseNotifications(oldWigo, remoteWigo)
 	}
 
@@ -499,6 +688,58 @@ func (this *Wigo) AddOrUpdateRemoteWigo(remoteWigo *Wigo) {
 	// hosts two levels down only inside this one, and their timelines are kept
 	// here. See RecordHostStatuses.
 	RecordHostStatuses(_remoteWigo)
+
+	return true
+}
+
+// ForgetRemoteWigo drops a polled remote that now answers under another uuid,
+// a reinstall, so the new one can take its name.
+func (this *Wigo) ForgetRemoteWigo(uuid string) {
+	this.Lock()
+	defer this.Unlock()
+
+	this.RemoteWigos.Remove(uuid)
+	forgetRemoteEndpoint(uuid)
+}
+
+// HoldPlaceForRemote stands in for a polled remote that has not answered since
+// this wigo started, so the health loop reports it down like any other. The
+// push server does the same for its clients.
+func (this *Wigo) HoldPlaceForRemote(key string, name string, since int64) {
+	this.Lock()
+	defer this.Unlock()
+
+	if _, held := this.RemoteWigos.Get(key); held {
+		return
+	}
+
+	stub := new(Wigo)
+	stub.stub = true
+	stub.Uuid = key
+	stub.Hostname = name
+	stub.IsAlive = true
+	stub.GlobalStatus = 100
+	stub.LocalHost = NewHost()
+	stub.LocalHost.Name = name
+	stub.LocalHost.SetParentWigo(stub)
+	stub.RemoteWigos = NewConcurrentMapWigos()
+	stub.LastUpdate = since
+	this.RemoteWigos.Set(key, stub)
+}
+
+// ReleasePlaceForRemote drops the stand-in once the remote answered, saying it
+// is back when it had been reported down.
+func (this *Wigo) ReleasePlaceForRemote(key string) {
+	this.Lock()
+	tmp, held := this.RemoteWigos.Get(key)
+	if held {
+		this.RemoteWigos.Remove(key)
+	}
+	this.Unlock()
+
+	if held && !tmp.(*Wigo).IsAlive {
+		tmp.(*Wigo).Up()
+	}
 }
 
 func (this *Wigo) CompareTwoWigosAndRaiseNotifications(oldWigo *Wigo, newWigo *Wigo) {
@@ -579,13 +820,13 @@ func (this *Wigo) InitOrReloadLogger() (err error) {
 		}
 	}
 
-	f, err := os.OpenFile(LocalWigo.GetConfig().Global.LogFile, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
+	f, err := os.OpenFile(LocalWigo.GetConfig().Global.LogFile, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0640)
 	if err != nil {
 		fmt.Printf("Fail to open logfile %s : %s\n", LocalWigo.GetConfig().Global.LogFile, err)
 		return err
 	} else {
 		LocalWigo.logfilehandle = f
-		writer := io.MultiWriter(os.Stdout, f)
+		writer := singleLineWriter{io.MultiWriter(os.Stdout, f)}
 
 		log.SetOutput(writer)
 		log.SetPrefix(LocalWigo.GetLocalHost().Name + " ")

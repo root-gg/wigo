@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"container/list"
+	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -353,34 +356,34 @@ func threadCallbacks(chanCallbacks chan wigo.INotification) {
 	mailEnabled := wigo.GetLocalWigo().GetConfig().Notifications.EmailEnabled
 	appriseEnabled := wigo.GetLocalWigo().GetConfig().Notifications.AppriseEnabled
 
-	for {
-		notification := <-chanCallbacks
+	if httpEnabled != 0 && wigo.GetLocalWigo().GetConfig().Notifications.HttpInsecureSkipVerify {
+		log.Printf("Notifications : the certificate of the http callback is not verified (HttpInsecureSkipVerify)")
+	}
 
+	wigo.DispatchNotifications(chanCallbacks, func(notification wigo.INotification) {
 		// Serialize notification
 		json, err := notification.ToJson()
 		if err != nil {
 			log.Printf("Fail to decode notification : %s", err)
-			continue
+			return
 		}
 
 		// Send it
-		go func() {
-			if httpEnabled != 0 {
-				err := wigo.CallbackHttp(string(json))
-				if err != nil && mailEnabled == 2 {
-					wigo.SendMail(notification.GetSummary(), notification.GetMessage())
-				}
-			}
-
-			if mailEnabled == 1 {
+		if httpEnabled != 0 {
+			err := wigo.CallbackHttp(string(json))
+			if err != nil && mailEnabled == 2 {
 				wigo.SendMail(notification.GetSummary(), notification.GetMessage())
 			}
+		}
 
-			if appriseEnabled != 0 {
-				wigo.SendApprise(notification)
-			}
-		}()
-	}
+		if mailEnabled == 1 {
+			wigo.SendMail(notification.GetSummary(), notification.GetMessage())
+		}
+
+		if appriseEnabled != 0 {
+			wigo.SendApprise(notification)
+		}
+	})
 }
 
 // execProbe runs a probe once and publishes its result.
@@ -416,122 +419,94 @@ func execProbe(probePath string, interval int, timeOut int) {
 		return
 	}
 
-	// Create Command
-	cmd := exec.Command(probePath)
+	stdout, stderr, timedOut, err := runProbeCommand(probePath, time.Second*time.Duration(timeOut))
+	commandOutput := append(stdout, stderr...)
 
-	// Capture stdOut
-	commandOutput := make([]byte, 0)
-
-	outputPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		probeResult = wigo.NewProbeResult(probeName, 500, -1, fmt.Sprintf("error getting stdout pipe: %s", err), "")
-		publish(probeResult)
-		return
-	}
-
-	errPipe, err := cmd.StderrPipe()
-	if err != nil {
-		probeResult = wigo.NewProbeResult(probeName, 500, -1, fmt.Sprintf("error getting stderr pipe: %s", err), "")
-		publish(probeResult)
-		return
-	}
-
-	combinedOutput := io.MultiReader(outputPipe, errPipe)
-
-	// Start
-	err = cmd.Start()
-	if err != nil {
-		probeResult = wigo.NewProbeResult(probeName, 500, -1, fmt.Sprintf("error starting command: %s", err), "")
-		publish(probeResult)
-		return
-	}
-
-	// Wait channel
-	done := make(chan error)
-	go func() {
-		commandOutput, err = io.ReadAll(combinedOutput)
-		if err != nil {
-			probeResult = wigo.NewProbeResult(probeName, 500, -1, fmt.Sprintf("error reading pipe: %s", err), "")
-			publish(probeResult)
-			return
-		}
-
-		done <- cmd.Wait()
-	}()
-
-	// Timeout or result ?
-	select {
-	case err := <-done:
-		if err != nil {
-
-			// Get exit code
-			exitCode := 1
-
-			if exiterr, ok := err.(*exec.ExitError); ok {
-				// The program has exited with an exit code != 0
-
-				// This works on both Unix and Windows. Although package
-				// syscall is generally platform dependent, WaitStatus is
-				// defined for both Unix and Windows and in both cases has
-				// an ExitStatus() method with the same signature.
-				if status, ok := exiterr.Sys().(syscall.WaitStatus); ok {
-					exitCode = status.ExitStatus()
-				}
-			}
-
-			if exitCode == 12 {
-				log.Printf(" - Probe %s is disabled\n", probeName)
-				return
-			}
-
-			if exitCode == 13 {
-				log.Printf(" - Probe %s responded with special exit code 13. Discarding result...\n", probeName)
-
-				// Disabling it
-				wigo.GetLocalWigo().DisableProbe(probeName)
-
-				// Remove result if present
-				wigo.GetLocalWigo().GetLocalHost().DeleteProbeByName(probeName)
-
-				return
-			}
-
-			// Create error probe
-			probeResult = wigo.NewProbeResult(probeName, 500, exitCode, fmt.Sprintf("error: %s", err), string(commandOutput))
-			publish(probeResult)
-			log.Printf(" - Probe %s in directory %s failed to exec : %s - %s\n", probeResult.Name, probeDirectory, err, probeResult.Detail)
-			return
-
-		} else {
-			probeResult = wigo.NewProbeResultFromJson(probeName, commandOutput)
-			publish(probeResult)
-
-			log.Printf(" - Probe %s in directory %s responded with status : %d\n", probeResult.Name, probeDirectory, probeResult.Status)
-
-			if probeResult.Status > 100 {
-				log.Printf(" 	--> %s\n", probeResult.Message)
-			}
-			return
-		}
-
-	case <-time.After(time.Second * time.Duration(timeOut)):
+	if timedOut {
 		probeResult = wigo.NewProbeResult(probeName, 500, -1, "Probe timeout", "")
 		publish(probeResult)
 
-		log.Printf(" - Probe %s in directory %s timeouted..\n", probeResult.Name, probeDirectory)
-
-		// Killing it..
-		log.Printf(" - Killing it...")
-		err := cmd.Process.Kill()
-		if err != nil {
-			log.Printf(" - Failed to kill probe %s : %s\n", probeName, err)
-			// TODO handle error
-		} else {
-			log.Printf(" - Probe %s successfully killed\n", probeName)
-		}
-
+		log.Printf(" - Probe %s in directory %s timeouted, its process group was killed\n", probeResult.Name, probeDirectory)
 		return
 	}
+
+	// It exited fine, only a helper it left behind still holds its output
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
+
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			probeResult = wigo.NewProbeResult(probeName, 500, -1, fmt.Sprintf("error starting command: %s", err), string(commandOutput))
+			publish(probeResult)
+			return
+		}
+
+		exitCode := exitErr.ExitCode()
+
+		if exitCode == 12 {
+			log.Printf(" - Probe %s is disabled\n", probeName)
+			return
+		}
+
+		if exitCode == 13 {
+			log.Printf(" - Probe %s responded with special exit code 13. Discarding result...\n", probeName)
+
+			// Disabling it
+			wigo.GetLocalWigo().DisableProbe(probeName)
+
+			// Remove result if present
+			wigo.GetLocalWigo().GetLocalHost().DeleteProbeByName(probeName)
+
+			return
+		}
+
+		// Create error probe
+		probeResult = wigo.NewProbeResult(probeName, 500, exitCode, fmt.Sprintf("error: %s", err), string(commandOutput))
+		publish(probeResult)
+		log.Printf(" - Probe %s in directory %s failed to exec : %s - %s\n", probeResult.Name, probeDirectory, err, probeResult.Detail)
+		return
+	}
+
+	// The result is stdout alone, stderr is diagnostics
+	if len(stderr) > 0 {
+		log.Printf(" - Probe %s wrote on stderr : %q\n", probeName, stderr)
+	}
+
+	probeResult = wigo.NewProbeResultFromJson(probeName, stdout)
+	publish(probeResult)
+
+	log.Printf(" - Probe %s in directory %s responded with status : %d\n", probeResult.Name, probeDirectory, probeResult.Status)
+
+	if probeResult.Status > 100 {
+		log.Printf(" 	--> %s\n", probeResult.Message)
+	}
+}
+
+// runProbeCommand runs a probe and stops it, and whatever it started, once
+// timeout is over.
+func runProbeCommand(probePath string, timeout time.Duration) (stdout []byte, stderr []byte, timedOut bool, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, probePath)
+
+	// Its own process group, so a timeout also kills the helpers it started
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+
+	// A helper that left the group can still hold the pipes open
+	cmd.WaitDelay = 2 * time.Second
+
+	var out, errOut bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+
+	err = cmd.Run()
+	timedOut = err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
+
+	return out.Bytes(), errOut.Bytes(), timedOut, err
 }
 
 func launchRemoteHostCheckRoutine(Hostname wigo.AdvancedRemoteWigoConfig) {
@@ -549,13 +524,8 @@ func launchRemoteHostCheckRoutine(Hostname wigo.AdvancedRemoteWigoConfig) {
 		host = Hostname.Hostname + ":" + strconv.Itoa(wigo.GetLocalWigo().GetConfig().Http.Port)
 	}
 
-	// Create vars
-	var resp *http.Response
-	var body []byte
-	var err error
-
 	// Create http client
-	client := http.Client{Timeout: time.Duration(time.Second)}
+	client := http.Client{Timeout: time.Duration(time.Second), CheckRedirect: wigo.NoRedirect}
 
 	sslEnabled := wigo.GetLocalWigo().GetConfig().RemoteWigos.SslEnabled
 	if Hostname.SslEnabled {
@@ -590,46 +560,113 @@ func launchRemoteHostCheckRoutine(Hostname wigo.AdvancedRemoteWigoConfig) {
 		req.SetBasicAuth(login, password)
 	}
 
-	for {
-		for i := 1; i <= 3; i++ {
-			resp, err = client.Do(req)
-			if err != nil {
-				time.Sleep(time.Second)
-			} else {
-				body, _ = io.ReadAll(resp.Body)
-				resp.Body.Close()
-				break
+	// A pinned uuid is reserved before anybody answers, restart or not
+	if Hostname.Uuid != "" {
+		if err := wigo.RegisterRemoteEndpoint(Hostname.Uuid, protocol+host, login, password); err != nil {
+			log.Printf("Can't reserve the uuid configured for %s : %s", host, err)
+		}
+	}
+
+	// The uuid of the last answer merged from this address
+	answeredAs := ""
+	started := time.Now().Unix()
+
+	// One poll : a remote that makes it fail costs that poll, not the process
+	poll := func() {
+		defer func() {
+			if problem := recover(); problem != nil {
+				log.Printf("Polling %s : recovered from %v", host, problem)
 			}
+		}()
+
+		// Never heard of since start : without a stand-in it would never be called down
+		merged := false
+		defer func() {
+			if !merged && answeredAs == "" {
+				wigo.GetLocalWigo().HoldPlaceForRemote(protocol+host, host, started)
+			}
+		}()
+
+		wigoObj, err := fetchRemoteWigo(&client, req, host, Hostname.CheckRemotesDepth)
+		if err != nil {
+			log.Printf("%s", err)
+			return
 		}
 
-		// Can't connect to remote wigo
-		if err != nil {
-			log.Printf("Can't connect to %s : %s", host, err)
-			time.Sleep(time.Second * time.Duration(secondsToSleep))
-			continue
-		}
-
-		// Instanciate object from remote return
-		wigoObj, err := wigo.NewWigoFromJson(body, Hostname.CheckRemotesDepth)
-		if err != nil {
-			log.Printf("Failed to parse return from host %s : %s\nReturn was : %s", host, err, body)
-			time.Sleep(time.Second * time.Duration(secondsToSleep))
-			continue
+		if Hostname.Uuid != "" && wigoObj.Uuid != Hostname.Uuid {
+			log.Printf("%s answered with uuid %q, expected %s. Discarding.", host, wigoObj.Uuid, Hostname.Uuid)
+			return
 		}
 
 		// Remember where this remote answered, so a call can later be
 		// forwarded to it. Only known once it has replied : the configuration
 		// holds a network address, while the rest of the API works with the
 		// hostname the remote reports for itself, and the two often differ.
-		wigo.RegisterRemoteEndpoint(wigoObj.Uuid, protocol+host, login, password)
+		if err := wigo.RegisterRemoteEndpoint(wigoObj.Uuid, protocol+host, login, password); err != nil {
+			log.Printf("%s answered with a uuid that is not its own : %s. Discarding.", host, err)
+			return
+		}
+
+		// Same address, new uuid : reinstalled, and the old entry holds its name
+		if answeredAs != "" && answeredAs != wigoObj.Uuid {
+			log.Printf("%s now answers with uuid %q instead of %s, forgetting the old one", host, wigoObj.Uuid, answeredAs)
+			wigo.GetLocalWigo().ForgetRemoteWigo(answeredAs)
+		}
 
 		// Send it to main
-		wigo.GetLocalWigo().AddOrUpdateRemoteWigo(wigoObj)
+		if merged = wigo.GetLocalWigo().AddOrUpdateRemoteWigo(wigoObj); merged {
+			if answeredAs == "" {
+				wigo.GetLocalWigo().ReleasePlaceForRemote(protocol + host)
+			}
+			answeredAs = wigoObj.Uuid
+		}
+	}
 
-		// Sleep
+	for {
+		poll()
 		time.Sleep(time.Second * time.Duration(secondsToSleep))
 	}
 }
+
+// fetchRemoteWigo polls a remote once and decodes its answer.
+func fetchRemoteWigo(client *http.Client, req *http.Request, host string, depth int) (*wigo.Wigo, error) {
+	var resp *http.Response
+	var err error
+
+	for i := 1; i <= 3; i++ {
+		resp, err = client.Do(req)
+		if err == nil {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("Can't connect to %s : %s", host, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s answered with status %d, skipping", host, resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxRemoteStateSize)+1))
+	if err != nil {
+		return nil, fmt.Errorf("Fail to read the answer of %s : %s", host, err)
+	}
+	if len(body) > maxRemoteStateSize {
+		return nil, fmt.Errorf("%s answered more than %d bytes, skipping", host, maxRemoteStateSize)
+	}
+
+	wigoObj, err := wigo.NewWigoFromJson(body, depth)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to parse return from host %s : %s\nReturn started with : %.200q", host, err, body)
+	}
+
+	return wigoObj, nil
+}
+
+// Far above what a whole fleet behind one sub-master answers
+var maxRemoteStateSize = 64 << 20
 
 func threadHttp(config *wigo.HttpConfig) {
 	address := config.Address + ":" + strconv.Itoa(config.Port)
@@ -646,6 +683,10 @@ func threadHttp(config *wigo.HttpConfig) {
 	}
 
 	middlewares = append(middlewares, wigo.SecurityHeaders())
+
+	// Before the credential is looked at : a cross-site write is refused even
+	// when the browser attached a valid one.
+	middlewares = append(middlewares, wigo.RefusingCrossSiteWrites(config.TrustedOrigins))
 
 	// Inside the logging, so the log keeps the url the client actually asked
 	// for : the point of the line is to show what was requested, and a path
@@ -672,7 +713,15 @@ func threadHttp(config *wigo.HttpConfig) {
 	default:
 		log.Printf("Http server : open to anyone, %s", anonymousRole)
 	}
+	wigo.LogAccessWarnings(config)
 	middlewares = append(middlewares, wigo.Authenticating(config.Login, config.Password, anonymousRole))
+
+	// After the credential : only who presents none is held to the name
+	if anonymousRole != wigo.RoleNone && len(config.AllowedHosts) == 0 {
+		log.Println("Http server : anonymous callers are answered under any host name, " +
+			"set AllowedHosts to guard against DNS rebinding")
+	}
+	middlewares = append(middlewares, wigo.AllowingHosts(config.AllowedHosts))
 
 	handler := wigo.Chain(mux, middlewares...)
 

@@ -424,6 +424,67 @@ func TestAnOlderMeasurementDoesNotReopenTheDoor(t *testing.T) {
 	}
 }
 
+// A client dates its own measurements. One dated far ahead is not kept : it
+// would outlive the retention and block every honest one after it.
+func TestAMeasurementDatedAheadIsRefused(t *testing.T) {
+	setupHistoryTest(t)
+
+	now := time.Now().Unix()
+	client := newTestRemoteWigo("uuid-push", "behind-nat", "frontend")
+
+	for _, at := range []int64{now + 10*365*86400, now - 60, now + 120} {
+		probe := newTestProbe(client.LocalHost, "load", 100)
+		probe.Timestamp = at
+		probe.Metrics = []interface{}{metric(1, nil)}
+		client.LocalHost.Probes.Set("load", probe)
+		RecordPushedMetrics(client)
+	}
+
+	if rows := countMetricRows(t, "behind-nat", "load"); rows != 2 {
+		t.Errorf("Got %d rows, expected the two honest measurements alone", rows)
+	}
+}
+
+// Rows written ahead before dates were checked are dropped by the retention
+func TestMetricsDatedAheadAreDropped(t *testing.T) {
+	setupHistoryTest(t)
+
+	now := time.Now().Unix()
+	RecordProbeMetricsOf("behind-nat", pushedResult("load", now+10*365*86400))
+	RecordProbeMetricsOf("behind-nat", pushedResult("load", now+3600))
+
+	dropAgedMetrics()
+
+	if rows := countMetricRows(t, "behind-nat", "load"); rows != 1 {
+		t.Errorf("Got %d rows, expected only the one within a day ahead to be kept", rows)
+	}
+}
+
+// Revoking a client forgets the last measurement seen from it
+func TestRevokingAClientForgetsItsMeasurements(t *testing.T) {
+	setupHistoryTest(t)
+	authority := newTestAuthority(t)
+
+	authority.AddClientToWaitingList(testClientUuid, "behind-nat")
+	authority.AllowClient(testClientUuid)
+	alreadyRecorded("behind-nat", "load", time.Now().Unix())
+
+	authority.RevokeClient(testClientUuid)
+
+	lastPushedMetric.Lock()
+	defer lastPushedMetric.Unlock()
+	if len(lastPushedMetric.at) != 0 {
+		t.Errorf("Got %v, expected nothing remembered", lastPushedMetric.at)
+	}
+}
+
+func pushedResult(probe string, at int64) *ProbeResult {
+	result := NewProbeResult(probe, 100, 0, "fine", "")
+	result.Timestamp = at
+	result.Metrics = []interface{}{metric(1, nil)}
+	return result
+}
+
 func countMetricRows(t *testing.T, hostname string, probe string) int {
 	t.Helper()
 

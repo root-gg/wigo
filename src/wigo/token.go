@@ -24,8 +24,8 @@ import (
 // So a caller now has a role. Reading needs the credential, changing anything
 // needs an operator. The shared credential stays and stays an operator, because
 // an upgrade must not lock an administrator out of their own install -- it is
-// the thing you use to mint the first token, and the thing you remove once you
-// have.
+// the thing you use to mint the first token, and the thing you may remove once
+// you have, provided AnonymousRole says what a caller with nothing gets.
 
 const (
 	// Can read everything. Cannot change anything.
@@ -57,6 +57,10 @@ type ApiToken struct {
 	ExpiresAt int64 // zero for a token that does not expire
 	RevokedAt int64 // zero while it is still good
 	LastUsed  int64 // zero until it is first used
+
+	// The token that minted this one through the api, zero otherwise. Revoking
+	// a token revokes what it minted.
+	ParentId int64
 }
 
 // Usable reports whether the token may still authenticate anything.
@@ -77,9 +81,43 @@ const createApiTokensTable = `
         created_at int,
         expires_at int,
         revoked_at int,
-        last_used int
+        last_used int,
+        parent_id int not null default 0
     ) ;
     `
+
+// prepareApiTokensTable creates the table, and gives one written before tokens
+// had parents its parent_id column.
+func prepareApiTokensTable(db *sql.DB) error {
+	if _, err := db.Exec(createApiTokensTable); err != nil {
+		return err
+	}
+
+	rows, err := db.Query(`PRAGMA table_info(api_tokens);`)
+	if err != nil {
+		return err
+	}
+
+	found := false
+	for rows.Next() {
+		var index, notNull, primaryKey int
+		var name, kind string
+		var fallback interface{}
+
+		if err := rows.Scan(&index, &name, &kind, &notNull, &fallback, &primaryKey); err == nil && name == "parent_id" {
+			found = true
+		}
+	}
+	rows.Close()
+
+	if found {
+		return nil
+	}
+
+	_, err = db.Exec(`ALTER TABLE api_tokens ADD COLUMN parent_id int not null default 0;`)
+
+	return err
+}
 
 // IsValidRole reports whether a role is one this knows about.
 func IsValidRole(role string) bool {
@@ -109,6 +147,10 @@ func hashTokenSecret(secret string) string {
 // CreateApiToken mints one and returns the secret, which is the only time it
 // can ever be read.
 func CreateApiToken(name string, role string, expiresAt int64) (ApiToken, string, error) {
+	return createApiToken(name, role, expiresAt, 0)
+}
+
+func createApiToken(name string, role string, expiresAt int64, parentId int64) (ApiToken, string, error) {
 	if LocalWigo == nil || LocalWigo.sqlLiteConn == nil {
 		return ApiToken{}, "", fmt.Errorf("no database to store a token in")
 	}
@@ -134,13 +176,14 @@ func CreateApiToken(name string, role string, expiresAt int64) (ApiToken, string
 		Role:      role,
 		CreatedAt: time.Now().Unix(),
 		ExpiresAt: expiresAt,
+		ParentId:  parentId,
 	}
 
 	LocalWigo.sqlLiteLock.Lock()
 	result, err := LocalWigo.sqlLiteConn.Exec(
-		`INSERT INTO api_tokens(name,hash,role,created_at,expires_at,revoked_at,last_used)
-		 VALUES(?,?,?,?,?,0,0);`,
-		token.Name, hashTokenSecret(secret), token.Role, token.CreatedAt, token.ExpiresAt)
+		`INSERT INTO api_tokens(name,hash,role,created_at,expires_at,revoked_at,last_used,parent_id)
+		 VALUES(?,?,?,?,?,0,0,?);`,
+		token.Name, hashTokenSecret(secret), token.Role, token.CreatedAt, token.ExpiresAt, token.ParentId)
 	if err == nil {
 		token.Id, _ = result.LastInsertId()
 	}
@@ -163,7 +206,7 @@ func ApiTokens() ([]ApiToken, error) {
 	defer LocalWigo.sqlLiteLock.Unlock()
 
 	rows, err := LocalWigo.sqlLiteConn.Query(
-		`SELECT id,name,role,created_at,expires_at,revoked_at,last_used
+		`SELECT id,name,role,created_at,expires_at,revoked_at,last_used,parent_id
 		 FROM api_tokens ORDER BY created_at;`)
 	if err != nil {
 		return nil, err
@@ -174,7 +217,7 @@ func ApiTokens() ([]ApiToken, error) {
 	for rows.Next() {
 		var token ApiToken
 		if err := rows.Scan(&token.Id, &token.Name, &token.Role,
-			&token.CreatedAt, &token.ExpiresAt, &token.RevokedAt, &token.LastUsed); err != nil {
+			&token.CreatedAt, &token.ExpiresAt, &token.RevokedAt, &token.LastUsed, &token.ParentId); err != nil {
 			return nil, err
 		}
 		tokens = append(tokens, token)
@@ -183,7 +226,8 @@ func ApiTokens() ([]ApiToken, error) {
 	return tokens, rows.Err()
 }
 
-// RevokeApiToken stops a token working, keeping the row.
+// RevokeApiToken stops a token working, and every token it minted, keeping
+// the rows.
 //
 // Deleted would be tidier and worse : a revoked token that vanishes takes with
 // it the answer to "what was that thing called, and when did we turn it off".
@@ -195,9 +239,10 @@ func RevokeApiToken(id int64) error {
 	LocalWigo.sqlLiteLock.Lock()
 	defer LocalWigo.sqlLiteLock.Unlock()
 
+	now := time.Now().Unix()
+
 	result, err := LocalWigo.sqlLiteConn.Exec(
-		`UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at = 0;`,
-		time.Now().Unix(), id)
+		`UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at = 0;`, now, id)
 	if err != nil {
 		return err
 	}
@@ -206,7 +251,34 @@ func RevokeApiToken(id int64) error {
 		return fmt.Errorf("no token with id %d is still active", id)
 	}
 
-	return nil
+	_, err = LocalWigo.sqlLiteConn.Exec(
+		`WITH RECURSIVE minted(id) AS (
+		     SELECT id FROM api_tokens WHERE parent_id = ?
+		     UNION SELECT api_tokens.id FROM api_tokens JOIN minted ON api_tokens.parent_id = minted.id
+		 )
+		 UPDATE api_tokens SET revoked_at = ? WHERE id IN minted AND revoked_at = 0;`, id, now)
+
+	return err
+}
+
+// ApiTokenUsable reports whether the token with that id may still
+// authenticate anything, for what outlives the request that checked it.
+func ApiTokenUsable(id int64) bool {
+	if LocalWigo == nil || LocalWigo.sqlLiteConn == nil {
+		return false
+	}
+
+	LocalWigo.sqlLiteLock.Lock()
+	defer LocalWigo.sqlLiteLock.Unlock()
+
+	var token ApiToken
+	if err := LocalWigo.sqlLiteConn.QueryRow(
+		`SELECT expires_at,revoked_at FROM api_tokens WHERE id = ?;`, id).
+		Scan(&token.ExpiresAt, &token.RevokedAt); err != nil {
+		return false
+	}
+
+	return token.Usable(time.Now().Unix())
 }
 
 // authenticateToken resolves a presented secret to a role.
@@ -219,10 +291,10 @@ func authenticateToken(secret string) (ApiToken, bool) {
 
 	var token ApiToken
 	err := LocalWigo.sqlLiteConn.QueryRow(
-		`SELECT id,name,role,created_at,expires_at,revoked_at,last_used
+		`SELECT id,name,role,created_at,expires_at,revoked_at,last_used,parent_id
 		 FROM api_tokens WHERE hash = ?;`, hashTokenSecret(secret)).
 		Scan(&token.Id, &token.Name, &token.Role,
-			&token.CreatedAt, &token.ExpiresAt, &token.RevokedAt, &token.LastUsed)
+			&token.CreatedAt, &token.ExpiresAt, &token.RevokedAt, &token.LastUsed, &token.ParentId)
 
 	LocalWigo.sqlLiteLock.Unlock()
 
@@ -262,7 +334,10 @@ func noteTokenUsed(id int64) {
 
 // OpenForTokens prepares just enough of a wigo to read and write its tokens.
 func OpenForTokens(configFile string) error {
-	config := NewConfig(configFile)
+	config, err := LoadConfig(configFile)
+	if err != nil {
+		return err
+	}
 
 	wigo := new(Wigo)
 	wigo.config = config
@@ -277,7 +352,7 @@ func OpenForTokens(configFile string) error {
 	// Created if missing : a wigo that has never run has no tables, and asking
 	// somebody to start it first would be asking them to start the thing they
 	// cannot authenticate against.
-	if _, err := connection.Exec(createApiTokensTable); err != nil {
+	if err := prepareApiTokensTable(connection); err != nil {
 		return fmt.Errorf("cannot prepare the tokens table in %s : %s", config.Global.Database, err)
 	}
 

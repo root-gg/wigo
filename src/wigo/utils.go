@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 )
 
 // List probes in directory
@@ -86,4 +87,51 @@ func IsStringInArray(str string, l []string) bool {
 	}
 
 	return false
+}
+
+// TerminalSafe blanks the control characters of a string another host chose,
+// so only wigocli decides colours and cursor moves.
+func TerminalSafe(s string) string {
+	return terminalSafe(s, false)
+}
+
+func terminalSafe(s string, keepNewlines bool) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\t' || (keepNewlines && r == '\n') {
+			return r
+		}
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// MakeTerminalSafe blanks the control characters of every string of the tree
+// that ends up in a summary.
+func (this *Wigo) MakeTerminalSafe() {
+	this.Hostname = TerminalSafe(this.Hostname)
+	this.Version = TerminalSafe(this.Version)
+	this.GlobalMessage = TerminalSafe(this.GlobalMessage)
+
+	if this.LocalHost != nil {
+		this.LocalHost.Name = TerminalSafe(this.LocalHost.Name)
+		this.LocalHost.Group = TerminalSafe(this.LocalHost.Group)
+
+		if this.LocalHost.Probes != nil {
+			for item := range this.LocalHost.Probes.IterBuffered() {
+				probe := item.Val.(*ProbeResult)
+				probe.Name = TerminalSafe(probe.Name)
+				probe.Message = TerminalSafe(probe.Message)
+				probe.Version = TerminalSafe(probe.Version)
+				probe.ProbeDate = TerminalSafe(probe.ProbeDate)
+			}
+		}
+	}
+
+	if this.RemoteWigos != nil {
+		for item := range this.RemoteWigos.IterBuffered() {
+			item.Val.(*Wigo).MakeTerminalSafe()
+		}
+	}
 }

@@ -44,29 +44,56 @@ var remoteEndpoints = struct {
 // this runs while an operator waits.
 const maxRemoteAnswerSize = 1 << 20
 
-var remoteControlClient = http.Client{Timeout: 10 * time.Second}
+var remoteControlClient = http.Client{Timeout: 10 * time.Second, CheckRedirect: NoRedirect}
 
 // Running a probe on demand is the one call that legitimately takes a while :
 // the remote runs the probe before answering, and a probe worth rechecking by
 // hand is often one that talks to something slow. Everything else stays on the
 // short timeout, so an unhealthy remote cannot hold a page open.
-var remoteRecheckClient = http.Client{Timeout: (maxOnDemandProbeTimeout + 5) * time.Second}
+var remoteRecheckClient = http.Client{Timeout: (maxOnDemandProbeTimeout + 5) * time.Second, CheckRedirect: NoRedirect}
+
+// NoRedirect relays a remote's redirect as its answer : following it would let
+// the remote choose where this host's request goes.
+func NoRedirect(req *http.Request, via []*http.Request) error {
+	return http.ErrUseLastResponse
+}
 
 // RegisterRemoteEndpoint records where a remote answered, so a later call can
 // be forwarded to it. Called by the polling routine once it knows the uuid.
-func RegisterRemoteEndpoint(uuid string, baseUrl string, login string, password string) {
+//
+// A uuid stays bound to the first address it answered from : another polled
+// remote, or a push client, reporting it is refused, so neither its state nor
+// the calls forwarded to it can be taken over.
+func RegisterRemoteEndpoint(uuid string, baseUrl string, login string, password string) error {
 	if uuid == "" || baseUrl == "" {
-		return
+		return nil
 	}
 
 	remoteEndpoints.Lock()
 	defer remoteEndpoints.Unlock()
+
+	if known, bound := remoteEndpoints.byUuid[uuid]; bound {
+		if known.baseUrl != baseUrl {
+			return fmt.Errorf("uuid %q already answers from %s", uuid, known.baseUrl)
+		}
+	} else if tmp, pushing := LocalWigo.RemoteWigos.Get(uuid); pushing && !tmp.(*Wigo).stub {
+		return fmt.Errorf("uuid %q already belongs to a host pushing to this one, revoke it first if it moved to polling", uuid)
+	}
 
 	remoteEndpoints.byUuid[uuid] = remoteEndpoint{
 		baseUrl:  baseUrl,
 		login:    login,
 		password: password,
 	}
+
+	return nil
+}
+
+func forgetRemoteEndpoint(uuid string) {
+	remoteEndpoints.Lock()
+	defer remoteEndpoints.Unlock()
+
+	delete(remoteEndpoints.byUuid, uuid)
 }
 
 func remoteEndpointFor(uuid string) (remoteEndpoint, bool) {

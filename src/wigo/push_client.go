@@ -1,8 +1,10 @@
 package wigo
 
 import (
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/gob"
+	"encoding/hex"
 	"errors"
 	"log"
 	"net"
@@ -28,6 +30,7 @@ type PushClient struct {
 	config        *PushClientConfig
 	serverAddress string
 	uuidSignature []byte
+	secret        string
 	token         string
 	client        *rpc.Client
 	tlsConfig     *tls.Config
@@ -113,13 +116,15 @@ func NewPushClient(config *PushClientConfig) (this *PushClient, err error) {
 		log.Println("Push client : connected to push server ( insecure connection ) @ " + address)
 	}
 
+	this.secret = loadPushSecret(this.config.UuidSig)
+
 	// Check if the client is allowed to push to the server. If it's not
 	// the case add the client to a waiting appoval list. This beahviour may
 	// be disabled by setting the AutoAcceptClients configuration parametter
 	// to true on the push server.
 	log.Println("Push client : registering")
 	b := new(bool) // void response
-	err = this.CallWithTimeout("PushServer.Register", NewHelloRequest(nil), b, time.Duration(5)*time.Second)
+	err = this.CallWithTimeout("PushServer.Register", this.helloRequest(nil), b, time.Duration(5)*time.Second)
 	if err != nil {
 		if !config.SslEnabled && err.Error() == "unexpected EOF" {
 			log.Println("Push client : error while trying to register, maybe remote server is expecting a TLS connection ?")
@@ -144,6 +149,44 @@ func NewPushClient(config *PushClientConfig) (this *PushClient, err error) {
 	}
 
 	return
+}
+
+// A hello request carrying our secret, only ever sent to a verified server
+func (this *PushClient) helloRequest(uuidSignature []byte) *HelloRequest {
+	req := NewHelloRequest(uuidSignature)
+	req.Secret = this.secret
+	return req
+}
+
+// The secret proving this machine is the one that registered, kept beside the
+// uuid signature and created on first use
+func loadPushSecret(uuidSigFile string) string {
+	file := strings.TrimSuffix(uuidSigFile, ".sig") + ".secret"
+
+	content, err := os.ReadFile(file)
+	if err == nil {
+		if secret := strings.TrimSpace(string(content)); secret != "" {
+			return secret
+		}
+	} else if !os.IsNotExist(err) {
+		log.Printf("Push client : unable to read %s, going on without a secret (%s)", file, err)
+		return ""
+	}
+
+	random := make([]byte, 32)
+	if _, err := rand.Read(random); err != nil {
+		log.Printf("Push client : unable to generate a secret, going on without one (%s)", err)
+		return ""
+	}
+	secret := hex.EncodeToString(random)
+
+	// One we could not keep would lock us out at the next start
+	if err := os.WriteFile(file, []byte(secret+"\n"), 0600); err != nil {
+		log.Printf("Push client : unable to write %s, going on without a secret (%s)", file, err)
+		return ""
+	}
+
+	return secret
 }
 
 // Download the server certificate from the server thus
@@ -181,7 +224,7 @@ func (this *PushClient) SignUuid() (err error) {
 	log.Println("Push client : Ask for uuid signature!")
 	for {
 		// Check if the client has been allowed and ask the server to sign the client's uuid
-		err = this.CallWithTimeout("PushServer.GetUuidSignature", NewHelloRequest(nil), &this.uuidSignature, time.Duration(5)*time.Second)
+		err = this.CallWithTimeout("PushServer.GetUuidSignature", this.helloRequest(nil), &this.uuidSignature, time.Duration(5)*time.Second)
 		if err != nil {
 			if err.Error() == "WAITING" {
 				log.Println("Push client : I'm on the waiting list of the server, will retry later")
@@ -218,7 +261,7 @@ func (this *PushClient) Hello() (err error) {
 
 	log.Println("Push client : Hello")
 	for {
-		err = this.CallWithTimeout("PushServer.Hello", NewHelloRequest(this.uuidSignature), &this.token, time.Duration(5)*time.Second)
+		err = this.CallWithTimeout("PushServer.Hello", this.helloRequest(this.uuidSignature), &this.token, time.Duration(5)*time.Second)
 		if err != nil {
 			if err.Error() == "WAITING" {
 				log.Println("Push client : waiting to be allowed on server")

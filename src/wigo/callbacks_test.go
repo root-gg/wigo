@@ -1,8 +1,11 @@
 package wigo
 
 import (
+	"log"
+	"mime"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,7 +27,10 @@ func fakeApprise(t *testing.T) (path string, calls func() []string) {
 		t.Fatalf("Fail to create the calls directory : %s", err)
 	}
 
-	content := "#!/bin/sh\necho \"$@\" > " + output + "/call-$$\n"
+	// The url comes in a config file, recorded after the arguments
+	content := "#!/bin/sh\nconfig=''\nprev=''\n" +
+		"for arg in \"$@\"; do [ \"$prev\" = --config ] && config=$arg; prev=$arg; done\n" +
+		"{ echo \"$@\"; [ -n \"$config\" ] && cat \"$config\"; } > " + output + "/call-$$\n"
 	if err := os.WriteFile(script, []byte(content), 0755); err != nil {
 		t.Fatalf("Fail to write the fake apprise script : %s", err)
 	}
@@ -232,6 +238,44 @@ func TestCallbackHttpOnUnreachableUrl(t *testing.T) {
 	}
 }
 
+// The callback carries the notification and maybe a token in its url : an
+// https endpoint has to prove who it is unless the operator said otherwise.
+func TestCallbackHttpVerifiesTheCertificate(t *testing.T) {
+
+	wigo := setupTestWigo(t, "databases")
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer server.Close()
+
+	wigo.GetConfig().Notifications.HttpUrl = server.URL
+
+	if err := CallbackHttp(`{"Message":"Host db-1 DOWN"}`); err == nil {
+		t.Errorf("Expected an error against an untrusted certificate")
+	}
+
+	wigo.GetConfig().Notifications.HttpInsecureSkipVerify = true
+	if err := CallbackHttp(`{"Message":"Host db-1 DOWN"}`); err != nil {
+		t.Errorf("CallbackHttp() returned %s with HttpInsecureSkipVerify", err)
+	}
+}
+
+// An endpoint that refuses the notification has not received it.
+func TestCallbackHttpFailsOnARefusal(t *testing.T) {
+
+	wigo := setupTestWigo(t, "databases")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	wigo.GetConfig().Notifications.HttpUrl = server.URL
+
+	if err := CallbackHttp(`{"Message":"Host db-1 DOWN"}`); err == nil {
+		t.Errorf("Expected an error when the callback answers 500")
+	}
+}
+
 func TestNotificationSerialization(t *testing.T) {
 
 	wigo := setupTestWigo(t, "databases")
@@ -257,5 +301,98 @@ func TestNotificationSerialization(t *testing.T) {
 		if notification.GetSummary() != "" && notification.GetMessage() == "" {
 			t.Errorf("Got a summary without a message")
 		}
+	}
+}
+
+// An apprise url usually holds a credential : other local users must find it
+// neither on the command line nor in the log.
+func TestAppriseUrlStaysOutOfArgvAndLog(t *testing.T) {
+
+	wigo := setupTestWigo(t, "databases")
+
+	directory := t.TempDir()
+	script := filepath.Join(directory, "apprise")
+	record := filepath.Join(directory, "record")
+	content := "#!/bin/sh\nprev=''\n" +
+		"for arg in \"$@\"; do [ \"$prev\" = --config ] && stat -c %a \"$arg\" >> " + record + "; prev=$arg; done\n" +
+		"echo \"$@\" >> " + record + "\n"
+	if err := os.WriteFile(script, []byte(content), 0755); err != nil {
+		t.Fatalf("Fail to write the fake apprise script : %s", err)
+	}
+
+	secret := "mailto://alice:S3CRET@mail.example.invalid"
+	notifications := wigo.GetConfig().Notifications
+	notifications.AppriseEnabled = 1
+	notifications.ApprisePath = script
+	notifications.AppriseUrls = []string{secret}
+
+	var logged strings.Builder
+	log.SetOutput(&logged)
+	SendApprise(NewNotificationFromMessageForHost("Host db-1 DOWN", "db-1", "databases"))
+	log.SetOutput(os.Stderr)
+
+	recorded, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatalf("Apprise was not run : %s", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(recorded)), "\n")
+	if len(lines) != 2 || lines[0] != "600" {
+		t.Errorf("Got %q, expected the config file mode then the arguments", recorded)
+	}
+	if strings.Contains(string(recorded), "S3CRET") {
+		t.Errorf("The url is on the command line : %q", recorded)
+	}
+	if strings.Contains(logged.String(), "S3CRET") {
+		t.Errorf("The url is in the log : %q", logged.String())
+	}
+	if !strings.Contains(logged.String(), "Sent to apprise url : mailto://...") {
+		t.Errorf("Got %q, expected a redacted url in the log", logged.String())
+	}
+}
+
+func TestCallbackUrlIsRedactedInTheLog(t *testing.T) {
+	cases := map[string]string{
+		"https://hooks.example.test/T000/B000/XXXX?token=abc": "https://hooks.example.test/...",
+		"http://user:pass@example.test":                       "http://example.test/...",
+		"http://example.test/":                                "http://example.test",
+	}
+
+	for given, expected := range cases {
+		if got := redactHttpUrl(given); got != expected {
+			t.Errorf("redactHttpUrl(%q) = %q, expected %q", given, got, expected)
+		}
+	}
+}
+
+// A hostname chosen by an unauthenticated push caller ends up in the subject :
+// it must not add a header or start the body.
+func TestMailSubjectCannotAddHeaders(t *testing.T) {
+	setupTestWigo(t, "databases")
+
+	from := mail.Address{Name: "Wigo", Address: "wigo@example.test"}
+	to := mail.Address{Address: "ops@example.test"}
+	message := "New client x\r\nReply-To: attacker@evil.test\r\nContent-Type: text/html\r\n\r\n<b>forged</b>"
+
+	parsed, err := mail.ReadMessage(strings.NewReader(mailContent(from, to, message, "summary")))
+	if err != nil {
+		t.Fatalf("The mail does not parse : %s", err)
+	}
+
+	if got := parsed.Header.Get("Reply-To"); got != "" {
+		t.Errorf("Got Reply-To %q, expected none", got)
+	}
+	if got := parsed.Header.Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Errorf("Got Content-Type %q", got)
+	}
+	if got := parsed.Header.Get("From"); got != from.String() {
+		t.Errorf("Got From %q, expected %q", got, from.String())
+	}
+
+	subject, err := new(mime.WordDecoder).DecodeHeader(parsed.Header.Get("Subject"))
+	if err != nil {
+		t.Fatalf("The subject does not decode : %s", err)
+	}
+	if !strings.HasPrefix(subject, "New client x Reply-To: attacker@evil.test") {
+		t.Errorf("Got subject %q, expected the whole message on one line", subject)
 	}
 }

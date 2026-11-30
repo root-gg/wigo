@@ -10,7 +10,12 @@ use Wigo::Probe qw/:all/;
 use Time::HiRes qw/time/;
 
 use LWP::UserAgent;
-my $UA = LWP::UserAgent->new;
+# The endpoint answers for itself : a redirect is reported, never followed.
+my $UA = LWP::UserAgent->new(
+    max_redirect      => 0,
+    max_size          => 16 * 1024 * 1024,
+    protocols_allowed => [ 'http', 'https' ],
+);
 $UA->timeout(5);
 
 use JSON;
@@ -91,7 +96,7 @@ for my $agent ( keys %{ config->{'agents'} } )
                 detail->{$agent}->{'status'} = "CHANNEL CAPACITY WARNING";
             }
             
-            for my $metric ( keys $data->{$item} )
+            for my $metric ( keys %{ $data->{$item} } )
             {
                 detail->{$agent}->{$type}->{$item}->{$metric} = $data->{$item}->{$metric};
                 next unless grep { $metric eq $_ } @{ config->{'metrics'} };

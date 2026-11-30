@@ -164,3 +164,81 @@ func TestARuleFreeWigoHoldsNothing(t *testing.T) {
 		t.Errorf("Got %v, expected nothing to report", problems)
 	}
 }
+
+// A remote listing a dead host it invented, named like a rule's parent, must
+// not quiet hosts it does not report.
+func TestARemoteCannotInventADeadParent(t *testing.T) {
+	setupDependencyTest(t, DependencyConfig{Group: "par1", DependsOn: []string{"router-par1"}})
+	remoteNamed(t, "web1", true).LocalHost.Group = "par1"
+
+	evil := newTestRemoteWigo("evil", "evil", "")
+	invented := newTestRemoteWigo("invented", "router-par1", "network")
+	invented.IsAlive = false
+	evil.RemoteWigos.Set("invented", invented)
+	LocalWigo.RemoteWigos.Set("evil", evil)
+
+	if parent, held := heldByDependencies("web1", "par1", 500); held {
+		t.Errorf("web1 was held behind %q, which only another remote claims is down", parent)
+	}
+}
+
+// A sub-master speaks for the hosts behind it, parent included
+func TestAParentNestedNextToItsHostIsBelieved(t *testing.T) {
+	setupDependencyTest(t, DependencyConfig{Group: "par1", DependsOn: []string{"router-par1"}})
+
+	sub := newTestRemoteWigo("sub", "sub", "")
+	router := newTestRemoteWigo("router", "router-par1", "network")
+	router.IsAlive = false
+	sub.RemoteWigos.Set("router", router)
+	sub.RemoteWigos.Set("web1", newTestRemoteWigo("web1", "web1", "par1"))
+	LocalWigo.RemoteWigos.Set("sub", sub)
+
+	if _, held := heldByDependencies("web1", "par1", 500); !held {
+		t.Errorf("web1 was reported while its sub-master says the router is down")
+	}
+}
+
+// A remote reporting itself dead is not believed : it is answering
+func TestARemoteCannotDeclareItselfDown(t *testing.T) {
+	setupDependencyTest(t, DependencyConfig{Group: "par1", DependsOn: []string{"router-par1"}})
+
+	router := newTestRemoteWigo("router", "router-par1", "network")
+	router.IsAlive = false
+	LocalWigo.AddOrUpdateRemoteWigo(router)
+
+	if _, held := heldByDependencies("web1", "par1", 500); held {
+		t.Errorf("web1 was held behind a router that is answering")
+	}
+}
+
+// Copies of real hosts nested under another remote cannot vouch for each other
+func TestNestedCopiesOfRealHostsCannotHoldThem(t *testing.T) {
+	setupDependencyTest(t, DependencyConfig{Group: "par1", DependsOn: []string{"router-par1"}})
+
+	sub := newTestRemoteWigo("sub", "sub", "")
+	sub.RemoteWigos.Set("router", newTestRemoteWigo("router", "router-par1", "network"))
+	sub.RemoteWigos.Set("web1", newTestRemoteWigo("web1", "web1", "par1"))
+	if !LocalWigo.AddOrUpdateRemoteWigo(sub) {
+		t.Fatal("sub-master refused")
+	}
+
+	evil := newTestRemoteWigo("evil", "evil", "")
+	deadCopy := newTestRemoteWigo("router", "router-par1", "network")
+	deadCopy.IsAlive = false
+	deadCopy.LastUpdate = 1 << 40
+	evil.RemoteWigos.Set("router", deadCopy)
+	evil.RemoteWigos.Set("web1", newTestRemoteWigo("web1", "web1", "par1"))
+	if !LocalWigo.AddOrUpdateRemoteWigo(evil) {
+		t.Fatal("evil refused as a whole, expected only its copies dropped")
+	}
+
+	tmp, _ := LocalWigo.RemoteWigos.Get("evil")
+	if tmp.(*Wigo).RemoteWigos.Count() != 0 {
+		t.Errorf("Nested copies of real hosts were kept")
+	}
+	for i := 0; i < 50; i++ {
+		if parent, held := heldByDependencies("web1", "par1", 500); held {
+			t.Fatalf("web1 held behind %q, a copy only evil reports dead", parent)
+		}
+	}
+}

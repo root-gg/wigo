@@ -93,6 +93,33 @@ func TestMetricsExposeWhatTheProbeMeasured(t *testing.T) {
 	}
 }
 
+// Two tags that sanitise to the same label name, or a value with a control
+// character, would make the whole document unparseable for every host.
+func TestMetricsStayParseableWhateverTheTags(t *testing.T) {
+	setupMetricsTest(t)
+
+	result := NewProbeResult("noisy", 100, 0, "fine", "")
+	result.Metrics = []interface{}{
+		map[string]interface{}{
+			"Tags":  map[string]interface{}{"a-b": "first", "a.b": "second\tvalue"},
+			"Value": float64(1),
+		},
+	}
+	result.SetHost(LocalWigo.GetLocalHost())
+	LocalWigo.GetLocalHost().Probes.Set("noisy", result)
+
+	line := metricLine(t, renderMetrics(), "wigo_probe_metric{")
+	if line == "" {
+		t.Fatalf("The metric is missing")
+	}
+	if strings.Count(line, "tag_a_b=") != 1 {
+		t.Errorf("Got %q, expected the label tag_a_b once", line)
+	}
+	if strings.Contains(line, `\t`) {
+		t.Errorf("Got %q, a Go escape is not valid in the text format", line)
+	}
+}
+
 // A metric without a numeric value is not a metric, and a probe that reports
 // nonsense must not break the whole scrape.
 func TestMetricsSkipWhatItCannotRead(t *testing.T) {

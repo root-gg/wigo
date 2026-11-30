@@ -2,6 +2,7 @@
 /var/log/wigo.err
 {
     rotate 7
+    create 0640 root adm
     daily
     missingok
     notifempty
