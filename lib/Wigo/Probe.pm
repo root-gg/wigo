@@ -6,6 +6,8 @@ use warnings;
 use Getopt::Long;
 use JSON;
 use File::Basename;
+use File::Temp qw/tempfile/;
+use Fcntl qw/O_RDONLY O_NOFOLLOW/;
 
 require Exporter;
 our @ISA = qw/Exporter/;
@@ -17,7 +19,8 @@ our %EXPORT_TAGS = ( all => \@EXPORT_OK );
 ###
 
 my $CONFIG_PATH     = $ENV{"WIGO_PROBE_CONFIG_ROOT"} || "/etc/wigo/conf.d";
-my $PERSIST_PATH    = "/tmp";
+# /tmp only for a probe run by hand or by an older wigo
+my $PERSIST_PATH    = $ENV{"WIGO_PROBE_STATE_DIR"} || "/tmp";
 
 my $version    = "0.10";
 
@@ -339,24 +342,30 @@ sub save
 
     my $path = $PERSIST_PATH . "/" . $name . ".wigo";
 
-    if ( open PERSIST, '>', $path )
-    {
-        eval {
-            print PERSIST $json->encode($persist)."\n";
-        };
-        close PERSIST;
-
-        if ( $@ )
-        {
-            status 300;
-            message "can't serialize persistant data : $@";
-            output 1;
-        }
-    }
-    else
+    my $data = eval { $json->encode($persist)."\n" };
+    if ( $@ )
     {
         status 300;
-        message "can't open persistant data file $path for writing : $!";
+        message "can't serialize persistant data : $@";
+        output 1;
+    }
+
+    # A fresh file renamed into place : nothing planted at $path is ever opened
+    my ( $fh, $tmp ) = eval { tempfile( $name . ".XXXXXX", DIR => $PERSIST_PATH, UNLINK => 0 ) };
+    if ( ! $fh )
+    {
+        status 300;
+        message "can't create persistant data file in $PERSIST_PATH : " . ( $@ || $! );
+        output 1;
+    }
+
+    my $written = ( print $fh $data );
+    if ( ! close $fh or ! $written or ! rename $tmp, $path )
+    {
+        my $error = $!;
+        unlink $tmp;
+        status 300;
+        message "can't write persistant data file $path : $error";
         output 1;
     }
 }
@@ -365,32 +374,41 @@ sub restore
 {
     my $path = $PERSIST_PATH . "/" . $name . ".wigo";
 
-    return unless -e $path;
+    return unless -e $path or -l $path;
 
-    if ( open PERSIST, '<', $path )
+    # A link or a file someone else left there is not this probe's state
+    my $fh;
+    if ( ! sysopen $fh, $path, O_RDONLY | O_NOFOLLOW )
     {
-        my @lines  = <PERSIST>;
-        close PERSIST;
+        return if -l $path;
 
-        chomp @lines;
-        my $str = join "\n", @lines;
-        return unless $str;
-
-        eval {
-            $persist = $json->decode( $str );
-        };
-
-        if ( $@ )
-        {
-            status 300;
-            message "can't deserialize persistant data : $@";
-            output 1;
-        }
-    }
-    else
-    {
         status 300;
         message "can't open persistant data file $path for reading : $!";
+        output 1;
+    }
+
+    my @stat = stat $fh;
+    if ( ! -f _ or $stat[4] != $> )
+    {
+        close $fh;
+        return;
+    }
+
+    my @lines  = <$fh>;
+    close $fh;
+
+    chomp @lines;
+    my $str = join "\n", @lines;
+    return unless $str;
+
+    eval {
+        $persist = $json->decode( $str );
+    };
+
+    if ( $@ )
+    {
+        status 300;
+        message "can't deserialize persistant data : $@";
         output 1;
     }
 }

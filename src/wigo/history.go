@@ -365,12 +365,17 @@ func dropAgedMetrics() {
 		return
 	}
 
-	oldest := time.Now().Unix() - int64(days)*86400
+	now := time.Now().Unix()
+	oldest := now - int64(days)*86400
+
+	// Rows dated ahead too, which a push client could write before its dates
+	// were checked. A day of margin for this host's own clock going back.
+	newest := now + 86400
 
 	LocalWigo.sqlLiteLock.Lock()
 	defer LocalWigo.sqlLiteLock.Unlock()
 
-	if _, err := LocalWigo.sqlLiteConn.Exec(`DELETE FROM metrics WHERE at < ?;`, oldest); err != nil {
+	if _, err := LocalWigo.sqlLiteConn.Exec(`DELETE FROM metrics WHERE at < ? OR at > ?;`, oldest, newest); err != nil {
 		log.Printf("Fail to drop the aged metrics : %s", err)
 	}
 }
@@ -554,6 +559,9 @@ func ForgetPushedMetrics(hostname string) {
 	}
 }
 
+// How far ahead of this host's clock a pushed measurement may be dated, in seconds
+const maxPushedMetricSkew = 600
+
 // RecordPushedMetrics keeps what a pushing client just measured.
 //
 // A client cannot be asked anything -- it sits behind a NAT -- so the only
@@ -570,9 +578,17 @@ func RecordPushedMetrics(remote *Wigo) {
 		return
 	}
 
+	newest := time.Now().Unix() + maxPushedMetricSkew
+
 	for item := range remote.LocalHost.Probes.IterBuffered() {
 		probe, ok := item.Val.(*ProbeResult)
 		if !ok {
+			continue
+		}
+
+		// The client dates its own measurements : one far ahead would outlive
+		// the retention and, as the last one seen, block the series
+		if probe.Timestamp > newest {
 			continue
 		}
 

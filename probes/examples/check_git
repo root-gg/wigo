@@ -7,6 +7,47 @@ use FindBin;
 use lib "$FindBin::Bin/../../lib";
 use Wigo::Probe qw/:all/;
 
+use POSIX ();
+
+# Runs a command as $uid, real ids and groups included, so nothing git starts
+# from the repository's config or hooks can take root back. No shell.
+sub run_as
+{
+    my ( $uid, $gid, $home, @command ) = @_;
+
+    my $pid = open( my $out, '-|' );
+    return ( "fork failed : $!", -1 ) unless defined $pid;
+
+    if ( $pid == 0 )
+    {
+        open STDERR, '>&', \*STDOUT;
+        $| = 1;
+
+        if ( $< != $uid or $> != $uid )
+        {
+            $) = "$gid $gid";
+            POSIX::setgid( $gid );
+            POSIX::setuid( $uid );
+
+            my @groups = split ' ', $);
+            if ( $< != $uid or $> != $uid or ( split ' ', $( )[0] != $gid or grep { $_ != $gid } @groups )
+            {
+                print "cannot run as uid $uid : $!\n";
+                POSIX::_exit( 126 );
+            }
+        }
+
+        $ENV{'HOME'} = $home;
+        { exec { $command[0] } @command };
+        print "cannot run $command[0] : $!\n";
+        POSIX::_exit( 127 );
+    }
+
+    my $output = do { local $/; <$out> } // '';
+    close $out;
+    return ( $output, $? );
+}
+
 ###
 # DEFAULT CONFIG
 ###
@@ -75,7 +116,7 @@ for my $key ( keys %{ config->{'repositories'} } )
         next;
     }
 
-    my $uid = getpwnam($user);
+    my ( $uid, $gid, $home ) = ( getpwnam($user) )[ 2, 3, 7 ];
     if ( ! defined $uid )
     {
         push @error, $key;
@@ -83,18 +124,17 @@ for my $key ( keys %{ config->{'repositories'} } )
         next;
     }
 
-    $> = $uid;
-    if ( $! )
+    my $branch = $rep->{'branch'} || 'master';
+    my ( $currentBranch, $status ) = run_as( $uid, $gid, $home, $git, 'rev-parse', '--abbrev-ref', 'HEAD' );
+    chomp $currentBranch;
+    if ( $status == 126 << 8 )
     {
         push @error, $key;
         detail->{$key}->{'error'} = "Failed to setuid to user " . $rep->{'user'};
+        detail->{$key}->{'error_detail'} = $currentBranch;
         next;
     }
-
-    my $branch = $rep->{'branch'} || 'master';
-    my $currentBranch = `git rev-parse --abbrev-ref HEAD 2>&1`;
-    chomp $currentBranch;
-    if ( $? )
+    if ( $status )
     {
         push @error, $key;
         detail->{$key}->{'error'} = "Failed to get current branch name";
@@ -110,8 +150,8 @@ for my $key ( keys %{ config->{'repositories'} } )
     }
 
     my $remote = $rep->{'remote'} || 'origin';
-    my $fetch = `git fetch $remote 2>&1`;
-    if ( $? )
+    my ( $fetch, $fetchStatus ) = run_as( $uid, $gid, $home, $git, 'fetch', $remote );
+    if ( $fetchStatus )
     {
         push @error, $key;
         detail->{$key}->{'error'} = "Failed to fetch remote";
@@ -119,8 +159,8 @@ for my $key ( keys %{ config->{'repositories'} } )
         next;
     }
 
-    my $diff = `git diff $remote/$branch --stat 2>&1`;
-    if ( $? )
+    my ( $diff, $diffStatus ) = run_as( $uid, $gid, $home, $git, 'diff', "$remote/$branch", '--stat' );
+    if ( $diffStatus )
     {
         push @error, $key;
         detail->{$key}->{'error'} = "Failed to get diff";

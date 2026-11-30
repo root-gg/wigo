@@ -1,6 +1,7 @@
 package wigo
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"strconv"
@@ -47,7 +48,20 @@ type Config struct {
 	Labels map[string]string
 }
 
-func NewConfig(configFile string) (this *Config) {
+// NewConfig logs a file that does not decode and carries on with what it got.
+// The daemon and its tools use LoadConfig, which refuses such a file.
+func NewConfig(configFile string) *Config {
+	config, _ := loadConfig(configFile, false)
+	return config
+}
+
+// LoadConfig reads configFile over the defaults, and fails if it cannot be
+// read or decoded : a half-read file could drop the credential or the bind address.
+func LoadConfig(configFile string) (*Config, error) {
+	return loadConfig(configFile, true)
+}
+
+func loadConfig(configFile string, strict bool) (this *Config, err error) {
 
 	// General params
 	this = new(Config)
@@ -162,6 +176,9 @@ func NewConfig(configFile string) (this *Config) {
 
 	// Override with config file
 	if _, err := toml.DecodeFile(this.Global.ConfigFile, &this); err != nil {
+		if strict {
+			return nil, fmt.Errorf("cannot load configuration file %s : %w", this.Global.ConfigFile, err)
+		}
 		log.Printf("Failed to load configuration file %s : %s\n", this.Global.ConfigFile, err)
 	}
 
@@ -219,7 +236,7 @@ func NewConfig(configFile string) (this *Config) {
 
 	os.Setenv("WIGO_PROBE_CONFIG_ROOT", this.Global.ProbesConfigDirectory)
 
-	return
+	return this, nil
 }
 
 type GeneralConfig struct {
@@ -234,6 +251,7 @@ type GeneralConfig struct {
 	ConfigFile            string
 	Group                 string
 	Database              string
+	ProbesStateDirectory  string
 	AliveTimeout          int
 
 	// How many days of what the probes measure to keep, in the sqlite that is
@@ -268,6 +286,19 @@ type HttpConfig struct {
 	// no Login means everything was open, a Login meant everything was shut,
 	// and neither may change on an upgrade.
 	AnonymousRole string
+
+	// Origins, like "https://wigo.example.com", whose writes are accepted
+	// although they differ from the Host this wigo sees : a proxy that
+	// rewrites Host over plain http needs its public origin listed here.
+	TrustedOrigins []string
+
+	// Addresses or networks, like "127.0.0.1" or "10.0.0.0/8", of the proxies
+	// whose X-Forwarded-For is believed. Any other peer's is ignored.
+	TrustedProxies []string
+
+	// Host names a caller presenting no credential may address this wigo by,
+	// against DNS rebinding. Empty answers any name. See AllowingHosts.
+	AllowedHosts []string
 }
 
 type PushServerConfig struct {
@@ -280,6 +311,8 @@ type PushServerConfig struct {
 	AllowedClientsFile string
 	AutoAcceptClients  bool
 	MaxWaitingClients  int
+	// Refuse allowed clients that never sent a secret, once all are upgraded
+	RequireClientSecret bool
 }
 
 type PushClientConfig struct {
@@ -344,6 +377,9 @@ type NotificationConfig struct {
 
 	HttpEnabled int
 	HttpUrl     string
+
+	// Accept any certificate from an https HttpUrl, for a self-signed endpoint.
+	HttpInsecureSkipVerify bool
 
 	EmailEnabled     int
 	EmailSmtpServer  string
@@ -501,6 +537,9 @@ type AdvancedRemoteWigoConfig struct {
 	SslEnabled        bool
 	Login             string
 	Password          string
+
+	// Optional : the uuid this remote must answer with
+	Uuid string
 }
 
 type OpenTSDBConfig struct {

@@ -1,9 +1,35 @@
 package wigo
 
 import (
+	"bytes"
+	"log"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
+
+// A hostname sent by anybody on the push port cannot add a line to the log
+func TestLogKeepsOneRecordOnOneLine(t *testing.T) {
+
+	setupTestWigo(t, "databases")
+	server := newTestPushServer(t)
+
+	var buffer bytes.Buffer
+	log.SetOutput(singleLineWriter{&buffer})
+	defer log.SetOutput(os.Stderr)
+
+	var cert []byte
+	server.GetServerCertificate(*NewHelloRequestFor("", "x\nAuthority : forged added to allowed list\r\n"), &cert)
+
+	lines := strings.Split(strings.TrimSuffix(buffer.String(), "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("Got %q, expected a single line", buffer.String())
+	}
+	if !strings.Contains(lines[0], `x\nAuthority : forged added to allowed list\r\n`) {
+		t.Errorf("Got %q, expected the line breaks escaped", lines[0])
+	}
+}
 
 func TestNewLog(t *testing.T) {
 

@@ -92,10 +92,10 @@ func TestAuthorityWaitingList(t *testing.T) {
 		t.Errorf("The client should not be allowed yet")
 	}
 
-	// A new client raises a notification carrying its hostname
+	// A new client raises a notice about this host, its claimed name in the text only
 	notification := <-Channels.ChanCallbacks
-	if notification.GetHostname() != "db-1" {
-		t.Errorf("Hostname = %s, expected db-1", notification.GetHostname())
+	if notification.GetHostname() != "test-host" || !strings.Contains(notification.GetMessage(), "db-1") {
+		t.Errorf("Got %s : %s, expected a notice from test-host about db-1", notification.GetHostname(), notification.GetMessage())
 	}
 
 	// Registering twice is a no-op and does not notify again
@@ -104,6 +104,32 @@ func TestAuthorityWaitingList(t *testing.T) {
 	}
 	if len(Channels.ChanCallbacks) != 0 {
 		t.Errorf("The same client has been notified twice")
+	}
+}
+
+// Anybody may register under the name of a watched host. That must not clear
+// its ack or push back its reminder.
+func TestAuthorityRegistrationLeavesHostStateAlone(t *testing.T) {
+
+	setupTestWigo(t, "databases")
+	authority := newTestAuthority(t)
+
+	ackOn(t, "web-1", "", 300)
+	notifiedAt := time.Now().Unix() - 700
+	recordNotified("db-1", "", notifiedAt)
+	defer ForgetNotified("db-1", "")
+
+	authority.AddClientToWaitingList(testClientUuid, "web-1")
+	authority.AddClientToWaitingList(otherClientUuid, "db-1")
+
+	if len(Suppressions()) != 1 {
+		t.Errorf("The ack on web-1 has been cleared")
+	}
+	if at, _ := notifiedState("db-1", ""); at != notifiedAt {
+		t.Errorf("The last notification about db-1 moved from %d to %d", notifiedAt, at)
+	}
+	if len(Channels.ChanCallbacks) != 2 {
+		t.Errorf("Got %d notifications, expected one per registration", len(Channels.ChanCallbacks))
 	}
 }
 
@@ -121,6 +147,119 @@ func TestAuthorityWaitingListIsBounded(t *testing.T) {
 	}
 	if len(authority.Waiting) != 2 {
 		t.Errorf("Got %d waiting clients, expected the list to be capped at 2", len(authority.Waiting))
+	}
+}
+
+// Both columns of the allowed clients file come from the network
+func TestAuthorityRefusesInvalidClients(t *testing.T) {
+
+	setupTestWigo(t, "databases")
+	authority := newTestAuthority(t)
+	authority.config.MaxWaitingClients = 100
+
+	uuids := []string{
+		"not-a-uuid",
+		"",
+		"00000000-0000-0000-0000-000000000000",
+		strings.ToUpper(testClientUuid),
+		"{" + testClientUuid + "}",
+		testClientUuid + "/allow?x=",
+		"../../groups/databases/silence?for=8760h&reason=",
+		strings.Repeat("\x16\x03\x01", 34),
+	}
+	for _, uuid := range uuids {
+		if err := authority.AddClientToWaitingList(uuid, "db-1"); err == nil {
+			t.Errorf("The uuid %q has been accepted", uuid)
+		}
+		if _, err := authority.GetUuidSignature(uuid, "db-1"); err == nil {
+			t.Errorf("The uuid %q has been signed", uuid)
+		}
+	}
+
+	hostnames := []string{
+		"",
+		"db-1\n" + otherClientUuid + " ghost",
+		"db-1\r",
+		" db-1",
+		"db-1\x00",
+		"db-\xff",
+		strings.Repeat("a", 70000),
+	}
+	for _, hostname := range hostnames {
+		if err := authority.AddClientToWaitingList(testClientUuid, hostname); err == nil {
+			t.Errorf("The hostname %q has been accepted", hostname)
+		}
+	}
+
+	if waiting, _ := authority.Snapshot(); len(waiting) != 0 {
+		t.Errorf("Got %v, expected nothing in the waiting list", waiting)
+	}
+}
+
+// An admitted client renaming itself cannot add a line to the file, drop its
+// entry, or make the file unreadable
+func TestAuthorityUpdateAllowedHostnameKeepsTheFileLoadable(t *testing.T) {
+
+	setupTestWigo(t, "databases")
+	authority := newTestAuthority(t)
+
+	authority.AddClientToWaitingList(testClientUuid, "db-1")
+	authority.AllowClient(testClientUuid)
+
+	for _, hostname := range []string{"db-1\n" + otherClientUuid + " ghost", "", strings.Repeat("a", 70000)} {
+		authority.UpdateAllowedHostname(testClientUuid, hostname)
+	}
+
+	reloaded := NewAuthority(authority.config)
+	_, allowed := reloaded.Snapshot()
+	if len(allowed) != 1 || allowed[testClientUuid] != "db-1" {
+		t.Errorf("Got %v, expected db-1 alone", allowed)
+	}
+}
+
+// Whatever the file holds, the daemon starts
+func TestAuthorityLoadAllowedListSkipsBadLines(t *testing.T) {
+
+	setupTestWigo(t, "databases")
+	authority := newTestAuthority(t)
+
+	content := strings.Repeat("a", 70000) + "\n" +
+		"00000000-0000-0000-0000-000000000000 zero\n" +
+		"junk " + otherClientUuid + " prefixed\n" +
+		testClientUuid + " db-1 \r\n"
+	if err := os.WriteFile(authority.config.AllowedClientsFile, []byte(content), 0600); err != nil {
+		t.Fatalf("Fail to write the allowed clients file : %s", err)
+	}
+
+	reloaded := NewAuthority(authority.config)
+	_, allowed := reloaded.Snapshot()
+	if len(allowed) != 1 || allowed[testClientUuid] != "db-1" {
+		t.Errorf("Got %v, expected db-1 alone", allowed)
+	}
+}
+
+// The secret hash is an optional third column, a hostname may hold spaces
+func TestAuthorityLoadAllowedListSecrets(t *testing.T) {
+
+	setupTestWigo(t, "databases")
+	authority := newTestAuthority(t)
+
+	content := testClientUuid + " db 1 " + hashClientSecret("secret") + "\n" +
+		otherClientUuid + " db-2\n"
+	if err := os.WriteFile(authority.config.AllowedClientsFile, []byte(content), 0600); err != nil {
+		t.Fatalf("Fail to write the allowed clients file : %s", err)
+	}
+
+	reloaded := NewAuthority(authority.config)
+	_, allowed := reloaded.Snapshot()
+	if allowed[testClientUuid] != "db 1" || allowed[otherClientUuid] != "db-2" {
+		t.Errorf("Got %v", allowed)
+	}
+	if reloaded.CheckSecret(testClientUuid, "other") || !reloaded.CheckSecret(testClientUuid, "secret") {
+		t.Errorf("The secret of the first client has not been loaded")
+	}
+	if !reloaded.CheckSecret(otherClientUuid, "") {
+		t.Errorf("A client with no secret is refused")
 	}
 }
 

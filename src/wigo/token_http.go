@@ -17,8 +17,8 @@ type TokenList struct {
 	// Whether the caller may mint or revoke any of these.
 	WriteActionsAllowed bool
 
-	// Whether anything guards this wigo at all. False means no credential is
-	// configured, so a token would be pointless : the api is already open.
+	// Whether anything guards this wigo at all. False means anonymous callers
+	// are operators, so a token would be pointless : the api is already open.
 	Guarded bool
 
 	Tokens []ApiToken
@@ -36,7 +36,7 @@ func HttpTokensHandler(w http.ResponseWriter, r *http.Request) (int, string) {
 
 	body, err := json.Marshal(TokenList{
 		WriteActionsAllowed: allowed,
-		Guarded:             GetLocalWigo().GetConfig().Http.Login != "",
+		Guarded:             HttpGuarded(GetLocalWigo().GetConfig().Http),
 		Tokens:              tokens,
 	})
 	if err != nil {
@@ -55,9 +55,10 @@ func HttpTokenCreateHandler(w http.ResponseWriter, r *http.Request) (int, string
 
 	// A token on an unguarded wigo is a lock on an open door : it would look
 	// like protection while every request without one still walks through.
-	if GetLocalWigo().GetConfig().Http.Login == "" {
-		return 400, "This wigo has no credential configured, so its api is open to anyone who can reach it. " +
-			"Set Login and Password in the [Http] section first, or a token protects nothing."
+	if !HttpGuarded(GetLocalWigo().GetConfig().Http) {
+		return 400, "Anonymous callers are operators on this wigo, so its api is open to anyone who can reach it. " +
+			"Set Login and Password in the [Http] section, or AnonymousRole to \"none\" or \"readonly\", " +
+			"first, or a token protects nothing."
 	}
 
 	role := r.URL.Query().Get("role")
@@ -70,7 +71,13 @@ func HttpTokenCreateHandler(w http.ResponseWriter, r *http.Request) (int, string
 		return 400, err.Error()
 	}
 
-	token, secret, err := CreateApiToken(r.URL.Query().Get("name"), role, expiresAt)
+	// A token cannot outlive the token that minted it, and goes when it is revoked
+	caller := CallerOf(r)
+	if caller.TokenExpiresAt > 0 && (expiresAt == 0 || expiresAt > caller.TokenExpiresAt) {
+		expiresAt = caller.TokenExpiresAt
+	}
+
+	token, secret, err := createApiToken(r.URL.Query().Get("name"), role, expiresAt, caller.TokenId)
 	if err != nil {
 		return 400, err.Error()
 	}

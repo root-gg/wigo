@@ -388,3 +388,60 @@ func TestTheOriginalRequestIsLeftAlone(t *testing.T) {
 		t.Errorf("The caller's request was rewritten to %q", request.URL.Path)
 	}
 }
+
+// A page on another site can make the browser send a write, with the cached
+// credential attached. It must be refused before it is authenticated, while
+// the interface itself, curl, wigocli and a forwarding master keep working.
+func TestACrossSiteWriteIsRefusedEvenWithTheCredential(t *testing.T) {
+	cases := []struct {
+		name     string
+		method   string
+		host     string
+		headers  map[string]string
+		trusted  []string
+		expected int
+	}{
+		{"another site over http", "POST", "wigo.example:4000",
+			map[string]string{"Origin": "https://other.example"}, nil, 403},
+		{"another site over https", "POST", "wigo.example:4000",
+			map[string]string{"Origin": "https://other.example", "Sec-Fetch-Site": "cross-site"}, nil, 403},
+		{"an opaque origin", "POST", "wigo.example:4000",
+			map[string]string{"Origin": "null"}, nil, 403},
+		{"no browser at all", "POST", "wigo.example:4000", nil, nil, 200},
+		{"the interface over http", "POST", "wigo.example:4000",
+			map[string]string{"Origin": "http://wigo.example:4000"}, nil, 200},
+		{"the interface over https", "POST", "wigo.example",
+			map[string]string{"Origin": "https://wigo.example", "Sec-Fetch-Site": "same-origin"}, nil, 200},
+		{"a read from another site", "GET", "wigo.example:4000",
+			map[string]string{"Origin": "https://other.example"}, nil, 200},
+		{"behind a proxy rewriting Host", "POST", "127.0.0.1:4000",
+			map[string]string{"Origin": "http://wigo.example"}, nil, 403},
+		{"behind a proxy, origin trusted", "POST", "127.0.0.1:4000",
+			map[string]string{"Origin": "http://wigo.example"}, []string{"http://wigo.example"}, 200},
+	}
+
+	for _, c := range cases {
+		reached := false
+		handler := Chain(Handler(func(w http.ResponseWriter, r *http.Request) (int, string) {
+			reached = true
+			return 200, "silenced"
+		}), RefusingCrossSiteWrites(c.trusted), Authenticating("germain", "s3cret", RoleNone))
+
+		request := httptest.NewRequest(c.method, "/api/groups/web/silence?for=8760h", nil)
+		request.Host = c.host
+		request.SetBasicAuth("germain", "s3cret")
+		for key, value := range c.headers {
+			request.Header.Set(key, value)
+		}
+
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+
+		if recorder.Code != c.expected {
+			t.Errorf("%s : got %d, expected %d", c.name, recorder.Code, c.expected)
+		}
+		if reached != (c.expected == 200) {
+			t.Errorf("%s : handler reached = %v", c.name, reached)
+		}
+	}
+}

@@ -107,8 +107,15 @@ func writeProbeMetrics(out *strings.Builder, hosts []metricsHost) {
 			}
 
 			labels := probeLabels(host, probe.Name)
+			// Distinct tags can sanitise to one name, which would break the scrape
+			seen := make(map[string]bool)
 			for _, tag := range sortedTags(metric["Tags"]) {
-				labels += fmt.Sprintf(",tag_%s=%q", sanitiseLabelName(tag.key), escapeLabelValue(tag.value))
+				name := "tag_" + sanitiseLabelName(tag.key)
+				if seen[name] {
+					continue
+				}
+				seen[name] = true
+				labels += fmt.Sprintf(",%s=%s", name, labelValue(tag.value))
 			}
 
 			fmt.Fprintf(out, "wigo_probe_metric{%s} %s\n", labels, formatFloat(value))
@@ -139,9 +146,9 @@ func writeQuietMetrics(out *strings.Builder, hosts []metricsHost) {
 		"1 for each ack or silence currently holding notifications back. Decided on this wigo.")
 
 	for _, suppression := range Suppressions() {
-		fmt.Fprintf(out, "wigo_notifications_suppressed{scope=%q,target=%q,probe=%q,kind=%q} 1\n",
-			escapeLabelValue(suppression.Scope), escapeLabelValue(suppression.Target),
-			escapeLabelValue(suppression.Probe), escapeLabelValue(suppression.Kind))
+		fmt.Fprintf(out, "wigo_notifications_suppressed{scope=%s,target=%s,probe=%s,kind=%s} 1\n",
+			labelValue(suppression.Scope), labelValue(suppression.Target),
+			labelValue(suppression.Probe), labelValue(suppression.Kind))
 	}
 }
 
@@ -208,11 +215,11 @@ func writeHelp(out *strings.Builder, name string, kind string, help string) {
 }
 
 func hostLabels(host metricsHost) string {
-	return fmt.Sprintf("host=%q,group=%q", escapeLabelValue(host.Name), escapeLabelValue(host.Group))
+	return fmt.Sprintf("host=%s,group=%s", labelValue(host.Name), labelValue(host.Group))
 }
 
 func probeLabels(host metricsHost, probe string) string {
-	return fmt.Sprintf("%s,probe=%q", hostLabels(host), escapeLabelValue(probe))
+	return fmt.Sprintf("%s,probe=%s", hostLabels(host), labelValue(probe))
 }
 
 func boolValue(value bool) string {
@@ -276,6 +283,12 @@ func sanitiseLabelName(name string) string {
 	}
 
 	return string(out)
+}
+
+// labelValue quotes a label value the way the text format reads it : %q would
+// add Go escapes such as \t that a Prometheus parser refuses.
+func labelValue(value string) string {
+	return `"` + escapeLabelValue(strings.ToValidUTF8(value, "\uFFFD")) + `"`
 }
 
 func escapeLabelValue(value string) string {

@@ -430,7 +430,7 @@ func parseProbeInterval(seconds string) (int, error) {
 // A probe linked into several interval directories is otherwise run once per
 // directory, by independent schedulers at different rates, each overwriting the
 // other's result -- and, for the probes that keep state between runs in
-// /tmp/<probe>.wigo, each corrupting the deltas the other computes. So exactly
+// <probe>.wigo, each corrupting the deltas the other computes. So exactly
 // one directory owns a probe.
 //
 // The smallest interval wins. Two directories are two instructions and one has

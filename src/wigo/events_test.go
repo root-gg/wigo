@@ -2,6 +2,7 @@ package wigo
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -161,5 +162,56 @@ func TestAnUntypedEventIsNamedMessage(t *testing.T) {
 	}
 	if got := eventName(LiveEvent{Type: EventSchedule}); got != EventSchedule {
 		t.Errorf("Got %q", got)
+	}
+}
+
+// A stream outlives the request that authenticated it : revoking or expiring
+// its token has to end it too.
+func TestAStreamEndsWithItsToken(t *testing.T) {
+	for _, ending := range []string{"revoked", "expired"} {
+		resetEvents(t)
+		setupTokenTest(t)
+
+		previous := eventHeartbeat
+		eventHeartbeat = 20 * time.Millisecond
+		t.Cleanup(func() { eventHeartbeat = previous })
+
+		token, secret, err := CreateApiToken("contractor", RoleReadOnly, time.Now().Unix()+3600)
+		if err != nil {
+			t.Fatalf("Unexpected error : %s", err)
+		}
+
+		handler := Chain(http.HandlerFunc(HttpEventsHandler), Authenticating("germain", "s3cret", RoleNone))
+		request := httptest.NewRequest("GET", "/api/events", nil)
+		request.Header.Set("Authorization", "Bearer "+secret)
+		ctx, cancel := context.WithCancel(request.Context())
+		defer cancel()
+
+		finished := make(chan struct{})
+		go func() {
+			handler.ServeHTTP(httptest.NewRecorder(), request.WithContext(ctx))
+			close(finished)
+		}()
+
+		for i := 0; i < 100 && EventSubscribers() == 0; i++ {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if EventSubscribers() != 1 {
+			t.Fatalf("%s : the stream did not open", ending)
+		}
+
+		if ending == "revoked" {
+			if err := RevokeApiToken(token.Id); err != nil {
+				t.Fatalf("Unexpected error : %s", err)
+			}
+		} else {
+			expireToken(t, "contractor", time.Now().Unix()-1)
+		}
+
+		select {
+		case <-finished:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s : the stream stayed open", ending)
+		}
 	}
 }

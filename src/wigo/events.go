@@ -107,6 +107,11 @@ func EventSubscribers() int {
 	return len(events.subscribers)
 }
 
+// How often an open stream says it is alive, and checks that the token which
+// opened it still works. Long enough not to be chatty, short enough that a
+// proxy with an idle timeout does not cut the connection.
+var eventHeartbeat = 25 * time.Second
+
 // HttpEventsHandler streams what happens, as server sent events.
 //
 // Not a wigo.Handler : those answer a status and a body, which is exactly the
@@ -138,10 +143,14 @@ func HttpEventsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Long enough not to be chatty, short enough that a proxy with an idle
-	// timeout does not cut the connection, and that a dead one is noticed.
-	heartbeat := time.NewTicker(25 * time.Second)
+	heartbeat := time.NewTicker(eventHeartbeat)
 	defer heartbeat.Stop()
+
+	// The credential was checked once, when the stream opened
+	caller := CallerOf(r)
+	expired := func() bool {
+		return caller.TokenExpiresAt > 0 && caller.TokenExpiresAt <= time.Now().Unix()
+	}
 
 	for {
 		select {
@@ -149,7 +158,7 @@ func HttpEventsHandler(w http.ResponseWriter, r *http.Request) {
 			return
 
 		case event, open := <-stream:
-			if !open {
+			if !open || expired() {
 				return
 			}
 			if err := writeEvent(w, controller, event); err != nil {
@@ -157,6 +166,10 @@ func HttpEventsHandler(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case <-heartbeat.C:
+			if caller.TokenId != 0 && (expired() || !ApiTokenUsable(caller.TokenId)) {
+				return
+			}
+
 			// A comment line : valid, ignored by the client, and enough to
 			// keep the connection alive and to notice a dead one.
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {

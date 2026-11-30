@@ -10,7 +10,11 @@ use Wigo::Probe qw/:all/;
 use Time::HiRes qw/time/;
 
 use LWP::UserAgent;
-my $UA = LWP::UserAgent->new;
+# Redirects are followed, as a browser would, but only to http and https.
+my $UA = LWP::UserAgent->new(
+    max_size          => 16 * 1024 * 1024,
+    protocols_allowed => [ 'http', 'https' ],
+);
 $UA->timeout(5);
 
 ###

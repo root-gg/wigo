@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/fatih/color"
 )
 
 func TestStatusToString(t *testing.T) {
@@ -130,5 +133,40 @@ func TestListProbesDirectories(t *testing.T) {
 	// Only subdirectories are returned, they are the probe intervals
 	if len(directories) != 1 || directories[0] != "60" {
 		t.Errorf("Got %v, expected only the 60 subdirectory", directories)
+	}
+}
+
+// A monitored host must not be able to clear or rewrite the operator's screen.
+func TestSummaryCarriesNoControlSequence(t *testing.T) {
+	setupTestWigo(t, "databases")
+
+	noColor := color.NoColor
+	color.NoColor = true
+	defer func() { color.NoColor = noColor }()
+
+	remote := newTestRemoteWigo("00000000-0000-4000-8000-000000000001", "evil\x1b[2J", "databases")
+	remote.GlobalStatus = 300
+	remote.Version = "1.0\x1b[H"
+	probe := newTestProbe(remote.GetLocalHost(), "load\x9b8m", 300)
+	probe.Message = "fine\r\n\x1b[8mhidden"
+	probe.Detail = map[string]interface{}{"note": "\u009b2J"}
+	remote.GetLocalHost().Probes.Set("load", probe)
+
+	LocalWigo.GlobalStatus = 300
+	LocalWigo.RemoteWigos.Set(remote.Uuid, remote)
+
+	LocalWigo.MakeTerminalSafe()
+
+	for name, output := range map[string]string{
+		"summary":       LocalWigo.GenerateSummary(true),
+		"probe summary": probe.Summary(),
+	} {
+		if strings.ContainsAny(output, "\x1b\r\u009b") {
+			t.Errorf("The %s carries a control character : %q", name, output)
+		}
+	}
+
+	if got := TerminalSafe("a\tb\nc"); got != "a\tb c" {
+		t.Errorf("TerminalSafe() = %q, expected tabs kept and newlines blanked", got)
 	}
 }

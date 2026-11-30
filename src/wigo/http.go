@@ -322,8 +322,7 @@ func HttpAuthorityListHandler(w http.ResponseWriter, r *http.Request) (int, stri
 		return 500, "Push server is not started"
 	}
 
-	result["waiting"] = LocalWigo.push.authority.Waiting
-	result["allowed"] = LocalWigo.push.authority.Allowed
+	result["waiting"], result["allowed"] = LocalWigo.push.authority.Snapshot()
 
 	// Return remotes list
 	json, err := json.Marshal(result)
@@ -637,10 +636,7 @@ const maxDisableDuration = 365 * 24 * time.Hour
 // any string -- so it is kept alongside who actually connected rather than
 // instead of it.
 func httpAuthor(r *http.Request, claimed string) string {
-	connected := r.RemoteAddr
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		connected = forwarded
-	}
+	connected := connectedAddress(r, GetLocalWigo().GetConfig().Http.TrustedProxies)
 
 	if caller := CallerOf(r); caller.Name != "" && caller.Name != "unauthenticated" {
 		connected = fmt.Sprintf("%s from %s", caller.Name, connected)

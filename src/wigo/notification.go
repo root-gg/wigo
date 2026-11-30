@@ -5,14 +5,19 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/mail"
 	"net/smtp"
 	"net/url"
+	"os"
 	"os/exec"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,6 +40,9 @@ type Notification struct {
 	// Set on a repeat about a problem left unattended long enough, which sends
 	// it to the apprise targets marked Escalation as well.
 	Escalated bool
+
+	// An event on this host rather than a status, cf. NewNotice
+	notice bool
 }
 
 type INotification interface {
@@ -92,6 +100,14 @@ func NewNotificationFromMessageForHost(message string, hostname string, group st
 	return
 }
 
+// NewNotice reports an event on this host. It carries no status of any host, so
+// it moves no ack, dependency hold or reminder clock.
+func NewNotice(message string) (this *Notification) {
+	this = NewNotificationFromMessageForHost(message, GetLocalWigo().GetHostname(), GetLocalWigo().GetLocalHost().Group)
+	this.notice = true
+	return
+}
+
 // SetStatus says how bad the news is, on the probe scale, so an ack can tell
 // whether the situation is still the one that was acknowledged.
 func (this *Notification) SetStatus(status int) *Notification {
@@ -110,6 +126,17 @@ func SendNotification(notification INotification) {
 	group := notification.GetGroup()
 	probe := notification.GetProbe()
 	status := notification.GetStatus()
+
+	if n, ok := notification.(*Notification); ok && n.notice {
+		if suppression, held := suppressionFor(hostname, group, probe, status); held {
+			log.Printf("Notification held back by the %s on %s : %s",
+				suppression.Kind, describeSuppressionTarget(suppression), notification.GetMessage())
+			return
+		}
+		log.Printf("New notification : %s", notification.GetMessage())
+		Channels.ChanCallbacks <- notification
+		return
+	}
 
 	// A situation that changed is not the one anybody acknowledged
 	clearAckOn(hostname, group, probe, status)
@@ -364,6 +391,8 @@ func SendMail(summary string, message string) {
 		Address: GetLocalWigo().GetConfig().Notifications.EmailFromAddress,
 	}
 
+	// Returns once every mail is sent, so the delivery workers bound the connections
+	var sent sync.WaitGroup
 	for i := range recipients {
 
 		to := mail.Address{
@@ -371,32 +400,28 @@ func SendMail(summary string, message string) {
 			Address: recipients[i],
 		}
 
+		sent.Add(1)
 		go func() {
-			title := message
-			// setup a map for the headers
-			header := make(map[string]string)
-			header["From"] = from.String()
-			header["To"] = to.String()
-			header["Subject"] = title
-
-			// setup the message
-			content := ""
-			for k, v := range header {
-				content += fmt.Sprintf("%s: %s\r\n", k, v)
-			}
-			content += "\r\n"
-			content += title
-			content += "\r\n"
-			content += summary
-			content += "\r\n"
-			content += fmt.Sprintf("Sent from %s on %s", LocalWigo.GetLocalHost().Name, time.Now().Format(time.RFC3339))
+			defer sent.Done()
+			content := mailContent(from, to, message, summary)
 
 			// Connect to the remote SMTP server.
-			c, err := smtp.Dial(server)
+			conn, err := net.DialTimeout("tcp", server, 10*time.Second)
 			if err != nil {
 				log.Printf("Fail to dial connect to smtp server %s : %s", server, err)
 				return
 			}
+			// A relay that stops answering must not hold a worker
+			conn.SetDeadline(time.Now().Add(time.Minute))
+
+			host, _, _ := net.SplitHostPort(server)
+			c, err := smtp.NewClient(conn, host)
+			if err != nil {
+				conn.Close()
+				log.Printf("Fail to talk to smtp server %s : %s", server, err)
+				return
+			}
+			defer c.Close()
 
 			// Set the sender and recipient.
 			c.Mail(from.Address)
@@ -415,12 +440,38 @@ func SendMail(summary string, message string) {
 				return
 			}
 
+			if err = wc.Close(); err != nil {
+				log.Printf("Fail to send notification to %s : %s", to.String(), err)
+				return
+			}
+
 			log.Printf(" - Sent to email address %s", to.String())
 
-			wc.Close()
+			c.Quit()
 		}()
 	}
 
+	sent.Wait()
+}
+
+// mailContent builds the mail. The subject is made of hostnames and probe
+// names other hosts chose, so it is kept to one encoded header line.
+func mailContent(from mail.Address, to mail.Address, message string, summary string) string {
+	subject := mime.QEncoding.Encode("utf-8", strings.Join(strings.Fields(message), " "))
+
+	content := "From: " + from.String() + "\r\n"
+	content += "To: " + to.String() + "\r\n"
+	content += "Subject: " + subject + "\r\n"
+	content += "MIME-Version: 1.0\r\n"
+	content += "Content-Type: text/plain; charset=utf-8\r\n"
+	content += "\r\n"
+	content += message
+	content += "\r\n"
+	content += summary
+	content += "\r\n"
+	content += fmt.Sprintf("Sent from %s on %s", LocalWigo.GetLocalHost().Name, time.Now().Format(time.RFC3339))
+
+	return content
 }
 
 func CallbackHttp(json string) (e error) {
@@ -428,11 +479,12 @@ func CallbackHttp(json string) (e error) {
 	log.Printf("We're gonna launch http notif...")
 
 	httpUrl := GetLocalWigo().GetConfig().Notifications.HttpUrl
+	skipVerify := GetLocalWigo().GetConfig().Notifications.HttpInsecureSkipVerify
 
 	// Create http client with timeout
 	c := http.Client{
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: skipVerify},
 			Dial: func(netw, addr string) (net.Conn, error) {
 				deadline := time.Now().Add(5 * time.Second)
 				c, err := net.DialTimeout(netw, addr, time.Second*5)
@@ -450,17 +502,80 @@ func CallbackHttp(json string) (e error) {
 	postValues.Add("Notification", string(json))
 
 	// Make request
+	// The url may carry a token, only its scheme and host are logged
+	name := redactHttpUrl(httpUrl)
+
 	resp, reqErr := c.PostForm(httpUrl, postValues)
 	if reqErr != nil {
-		log.Printf("Error sending callback to url %s : %s", httpUrl, reqErr)
+		var urlErr *url.Error
+		if errors.As(reqErr, &urlErr) {
+			reqErr = urlErr.Err
+		}
+		log.Printf("Error sending callback to url %s : %s", name, reqErr)
+		var certErr *tls.CertificateVerificationError
+		if errors.As(reqErr, &certErr) {
+			log.Printf("The callback's certificate is not trusted : set HttpInsecureSkipVerify = true in [Notifications] for a self-signed endpoint")
+		}
 		return reqErr
-	} else {
-		log.Printf(" - Sent to http url : %s", httpUrl)
 	}
-
 	resp.Body.Close()
 
+	// A refused notification is a failure, so the mail fallback can run
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		log.Printf("Error sending callback to url %s : it answered %s", name, resp.Status)
+		return fmt.Errorf("callback answered %s", resp.Status)
+	}
+
+	log.Printf(" - Sent to http url : %s", name)
+
 	return nil
+}
+
+// redactHttpUrl keeps the scheme and the host of a callback url.
+func redactHttpUrl(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return "(unparseable url)"
+	}
+
+	redacted := parsed.Scheme + "://" + parsed.Host
+	if parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+		redacted += "/..."
+	}
+
+	return redacted
+}
+
+// redactAppriseUrl keeps only the scheme : in an apprise url even the host can
+// be a token, as in slack://token/#channel.
+func redactAppriseUrl(raw string) string {
+	scheme, _, _ := strings.Cut(raw, "://")
+	return scheme + "://..."
+}
+
+// appriseConfigFile writes an apprise url to a temporary file only wigo can
+// read. The caller removes it.
+func appriseConfigFile(appriseUrl string) (string, error) {
+	// A second line would be a second url
+	if strings.ContainsAny(appriseUrl, "\r\n") {
+		return "", fmt.Errorf("the url spans several lines")
+	}
+
+	file, err := os.CreateTemp("", "wigo-apprise-*.conf")
+	if err != nil {
+		return "", err
+	}
+
+	_, err = file.WriteString(appriseUrl + "\n")
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(file.Name())
+		return "", err
+	}
+
+	return file.Name(), nil
 }
 
 // notificationIsEscalated reports whether this one also goes to the people who
@@ -519,31 +634,113 @@ func SendApprise(notification INotification) {
 		}
 	}
 
-	// Send to each URL in a separate goroutine
+	// One process per url, and back once they all ended, so the delivery
+	// workers bound the processes
+	var sent sync.WaitGroup
 	for _, url := range appriseUrls {
+		sent.Add(1)
 		go func(appriseUrl string, origin string) {
+			defer sent.Done()
+
+			name := redactAppriseUrl(appriseUrl) + origin
+
+			// The url holds a credential : a 0600 file, not the command line
+			configFile, err := appriseConfigFile(appriseUrl)
+			if err != nil {
+				log.Printf("Error sending apprise notification to %s : %s", name, err)
+				return
+			}
+			defer os.Remove(configFile)
+
 			// Create context with timeout (10 seconds)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 
-			// Create command: apprise -v -t "title" -b "body" url
-			cmd := exec.CommandContext(ctx, apprisePath, "-v", "-t", message, "-b", appriseSummary, appriseUrl)
+			cmd := exec.CommandContext(ctx, apprisePath, "-v", "-t", message, "-b", appriseSummary, "--config", configFile)
 
 			// Execute command
 			output, err := cmd.CombinedOutput()
 			if err != nil {
-				log.Printf("Error sending apprise notification to %s%s : %s", appriseUrl, origin, err)
+				log.Printf("Error sending apprise notification to %s : %s", name, err)
 				if len(output) > 0 {
-					log.Printf("Apprise verbose output for %s%s : %s", appriseUrl, origin, string(output))
+					log.Printf("Apprise verbose output for %s : %s", name, strings.ReplaceAll(string(output), appriseUrl, name))
 				}
 				return
 			}
 
-			// Log verbose output even on success for debugging
-			if len(output) > 0 {
-				log.Printf("Apprise verbose output for %s%s : %s", appriseUrl, origin, string(output))
-			}
-			log.Printf(" - Sent to apprise url : %s%s", appriseUrl, origin)
+			log.Printf(" - Sent to apprise url : %s", name)
 		}(url.Url, url.Origin())
 	}
+
+	sent.Wait()
+}
+
+// How many notifications are delivered at once, and how many may wait. A
+// monitored host decides how many notifications exist, so neither is open.
+const (
+	notificationWorkers = 8
+	notificationBacklog = 1024
+)
+
+// DispatchNotifications hands each notification to deliver, from a fixed
+// number of workers. The sender holds the tree lock, so this never makes it
+// wait : what does not fit is dropped, logged, and said later as a count.
+func DispatchNotifications(notifications chan INotification, deliver func(INotification)) {
+	dispatchNotifications(notifications, deliver, notificationWorkers, notificationBacklog, 10*time.Second)
+}
+
+func dispatchNotifications(notifications chan INotification, deliver func(INotification), workers int, backlog int, every time.Duration) {
+	queue := make(chan INotification, backlog)
+	for i := 0; i < workers; i++ {
+		go func() {
+			for notification := range queue {
+				deliver(notification)
+			}
+		}()
+	}
+
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+
+	dropped := 0
+	for {
+		select {
+		case notification := <-notifications:
+			select {
+			case queue <- notification:
+			default:
+				dropped++
+				notificationDropped(notification)
+			}
+
+		case <-ticker.C:
+			if dropped == 0 {
+				continue
+			}
+
+			select {
+			case queue <- NewNotificationFromMessage(fmt.Sprintf(
+				"%d notifications were dropped, too many arrived at once. See the log", dropped)):
+				dropped = 0
+			default:
+			}
+		}
+	}
+}
+
+// notificationDropped forgets that a dropped problem was notified, so the
+// repeat loop says it at its next pass instead of a whole interval later.
+func notificationDropped(notification INotification) {
+	log.Printf("Notification dropped, too many waiting to be sent : %s", notification.GetMessage())
+
+	if notification.GetStatus() <= 100 {
+		return
+	}
+
+	key := notifyKey(notification.GetHostname(), notification.GetProbe())
+
+	lastNotified.Lock()
+	defer lastNotified.Unlock()
+
+	delete(lastNotified.at, key)
 }

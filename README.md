@@ -96,8 +96,8 @@ machine it runs on, so it only works on one of those two:
 ```sh
 apt-get install lsb-release
 sudo mkdir -p /etc/apt/keyrings
-wget -qO- http://deb.carsso.com/deb.carsso.com.key | gpg --dearmor | sudo tee /etc/apt/keyrings/deb.carsso.com.gpg > /dev/null
-echo "deb [signed-by=/etc/apt/keyrings/deb.carsso.com.gpg] http://deb.carsso.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/deb.carsso.com.list
+wget -qO- https://deb.carsso.com/deb.carsso.com.key | gpg --dearmor | sudo tee /etc/apt/keyrings/deb.carsso.com.gpg > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/deb.carsso.com.gpg] https://deb.carsso.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/deb.carsso.com.list
 apt-get update
 apt-get install wigo
 ```
@@ -126,6 +126,7 @@ The main config file is split into sections. Below is what each section does and
 | `ProbesConfigDirectory` | Directory for per-probe config (e.g. `/etc/wigo/conf.d`). |
 | `UuidFile` | Path where the instance UUID is stored. |
 | `Database` | SQLite DB to store data (logs, status, etc.) (e.g. `/var/lib/wigo/wigo.db`). |
+| `ProbesStateDirectory` | Where probes keep their state between runs, readable by wigo only and emptied at each start (default `state` next to `Database`, so `/var/lib/wigo/state`). Passed to probes as `WIGO_PROBE_STATE_DIR`. |
 | `AliveTimeout` | Seconds without update before a remote is considered DOWN (e.g. `60`). |
 | `Debug` | Enable debug logging. |
 
@@ -141,6 +142,10 @@ HTTP API (used by the web UI and by PULL mode).
 | `SslCert`, `SslKey` | Paths to the server certificate and private key. |
 | `Login`, `Password` | Optional HTTP Basic Auth for the API. |
 | `AllowWriteActions` | Allow the API to change this host (enable, disable and repitch its probes). **Default `false`** — anyone reaching the dashboard could otherwise switch monitoring off. |
+| `AnonymousRole` | What a caller presenting no credential may do: `none`, `readonly` or `operator`. See [Authentication and roles](#authentication-and-roles). |
+| `TrustedOrigins` | Origins such as `"https://wigo.example.com"` whose writes are accepted although they do not match the `Host` wigo sees. Only needed behind a proxy that rewrites `Host` over plain HTTP. See [The HTTP layer](#the-http-layer). |
+| `TrustedProxies` | Addresses or networks (`"127.0.0.1"`, `"10.0.0.0/8"`) of the reverse proxies whose `X-Forwarded-For` is believed. Empty by default: the address recorded for a write is then always the one that connected. |
+| `AllowedHosts` | Host names (`"wigo.example.com"`, `"*.example.com"`) under which callers presenting no credential are answered. Empty by default, which answers any name. See [The HTTP layer](#the-http-layer). |
 
 ### `[PushServer]`
 
@@ -152,8 +157,9 @@ Central server for PUSH mode (clients connect here).
 | `Address`, `Port` | Listen address (e.g. `0.0.0.0`, `4001`). |
 | `SslEnabled` | Use TLS (recommended). |
 | `SslCert`, `SslKey` | **CA** certificate and private key (used to sign client UUIDs). |
-| `AllowedClientsFile` | File listing allowed client UUIDs (one per line). |
+| `AllowedClientsFile` | One `uuid hostname` line per allowed client, followed by the SHA-256 of the client's secret once it has sent one. |
 | `AutoAcceptClients` | If true, new clients are accepted without manual approval. |
+| `RequireClientSecret` | If true, allowed clients that never sent a secret are refused. Clients older than the secret, or admitted before it and not upgraded yet, can be impersonated by anyone who knows their uuid until this is on. Off by default. |
 
 ### `[PushClient]`
 
@@ -165,7 +171,7 @@ Client side for PUSH mode (this instance pushes to a central Wigo).
 | `Address`, `Port` | Push server host and port. |
 | `SslEnabled` | Use TLS (recommended). |
 | `SslCert` | Path to the **server’s** certificate (e.g. `/var/lib/wigo/master.crt`) so the client can verify the server. |
-| `UuidSig` | Path where the server’s signature of this client’s UUID is stored. |
+| `UuidSig` | Path where the server’s signature of this client’s UUID is stored. The client keeps a random secret beside it (`uuid.secret` next to `uuid.sig`), created at its first connection: the server only signs the UUID and opens a session for the caller that registered with it. Losing that file locks the client out until an operator revokes it and admits it again. |
 | `PushInterval` | Seconds between state pushes (e.g. `10`). |
 | `AllowRemoteControl` | Allow the push server to act on this client (enable, disable and repitch its probes). **Default `false`**, and separate from `[Http] AllowWriteActions` on purpose: opening the local API never hands the machine over to its master as well. |
 
@@ -180,7 +186,15 @@ List of remotes for **PULL** mode. The master polls these via HTTP.
 | `Login`, `Password` | HTTP Basic Auth for remote APIs. |
 | `List` | Simple list: `["host1", "host2:4000", ...]`. Port optional (default: master’s HTTP port). |
 
-For per-host options (custom port, TLS, auth, depth), use the advanced form in the config file (see comments in `etc/wigo.conf`).
+For per-host options (custom port, TLS, auth, depth, expected uuid), use the advanced form in the config file (see comments in `etc/wigo.conf`).
+
+A remote that has not answered since this wigo started is listed under its address (`host:port`) and reported down after `AliveTimeout`, like one that stopped answering; that entry goes away once the remote answers. Probe statuses and acks are not carried over a restart: the first answer after it is the new baseline.
+
+A poll counts as failed, and the remote's previous state is kept, when the answer is not a 200, is larger than 64 MiB, carries more than 100000 hosts and probes, or is not a complete wigo tree.
+
+A remote's uuid stays bound to the address it was first polled at. Another remote answering with that uuid, or a push client's, is discarded and logged, so it cannot replace that host's state or receive the calls forwarded to it. The binding lives in memory: set `Uuid` in an `[[AdvancedList]]` entry to keep it across restarts.
+
+A host name belongs to one uuid, whether the host is polled, pushes, or sits behind another wigo. Alerts, acks and flap counters are keyed by name, so a second host reporting a name already in use is discarded and logged (a nested one is dropped from its tree). A remote reinstalled behind the same address replaces its old entry. A reinstalled push client is refused until its old uuid is revoked (`POST /api/authority/hosts/{uuid}/revoke`).
 
 ### `[OpenTSDB]`
 
@@ -202,10 +216,13 @@ Alerts when probe or host status changes.
 | `MinLevelToSend` | Minimum status to trigger a notification (e.g. `250` = WARN and above). |
 | `OnProbeChange` | Notify on probe status change. |
 | `OnWigoChange` | Notify when a host goes UP/DOWN. |
-| `HttpEnabled`, `HttpUrl` | HTTP POST callback with notification payload. |
+| `HttpEnabled`, `HttpUrl` | HTTP POST callback with notification payload. An https url must present a trusted certificate, and an answer outside 2xx counts as a failure (so `EmailEnabled = 2` falls back to mail). |
+| `HttpInsecureSkipVerify` | Accept any certificate from an https `HttpUrl`, for a self-signed endpoint. Off by default. |
 | `EmailEnabled`, `EmailSmtpServer`, `EmailRecipients`, … | SMTP email alerts. |
-| `AppriseEnabled`, `ApprisePath`, `AppriseUrls` | Alerts via [Apprise](https://github.com/caronc/apprise). `AppriseUrls` receives **all** notifications. |
+| `AppriseEnabled`, `ApprisePath`, `AppriseUrls` | Alerts via [Apprise](https://github.com/caronc/apprise). `AppriseUrls` receives **all** notifications. Each url reaches apprise through a temporary 0600 file passed with `--config`, never on the command line, and the log shows only its scheme. |
 | `[[Notifications.AppriseTargets]]` | Apprise urls restricted to some groups, hosts and/or labels (see below). |
+
+Notifications are delivered by 8 workers, with at most 1024 waiting. A burst beyond that is dropped and logged, then announced as a single notification giving the count. With `RenotifyInterval` set, a dropped problem is repeated at the next pass.
 
 #### Filtering Apprise notifications
 
@@ -588,6 +605,8 @@ While a parent is not answering, nothing is said about what sits behind it. Noth
 
 **A parent this wigo has never heard of counts as up**, so the message goes out. Of the two directions that is the safe one: a typo then costs noise, where the other way round it would silently cost the alert. Rules that can never do anything — naming neither a `Host` nor a `Group`, or naming both, or depending on nothing — are reported at startup, because doing nothing at all is exactly what a working dependency looks like.
 
+**A parent's state is only taken from a source that can speak for it**: a host this wigo polls or is pushed by, whose liveness this wigo judges itself, or a host nested under the same remote as the one being held. A remote listing a dead parent next to hosts it does not report holds nothing back, and a remote never gets to say it is down itself.
+
 The status is unchanged: those hosts are still shown as down, still logged, still on their timeline. Only the interruption is held, and the **Held back** page lists what is currently quiet this way.
 
 A group cannot be acknowledged — forty hosts have no single status to say "I am on it" about. Silencing one is fine, since that claims nothing about state, and the group page carries the control. It targets the **label**, so a host that joins the group during the window is covered too.
@@ -747,13 +766,13 @@ It opens the database and nothing else — not the probes directory, not the log
 
 **The secret is readable exactly once**, in the answer that created it. Only its SHA-256 is stored, so a stolen database cannot be replayed against the API. A token is 32 random bytes rather than a password, which is why a fast hash is the right one — guessing 256 bits is the problem, not how quickly you can try.
 
-**The shared credential stays, and stays an operator.** An upgrade must not lock an administrator out of their own install: it is what you use to mint the first token, and what you remove once you have. A wigo with no `Login` set stays open, as it was.
+**The shared credential stays, and stays an operator.** An upgrade must not lock an administrator out of their own install: it is what you use to mint the first token. A wigo with no `Login` set stays open, as it was, and that includes one whose `Login` you removed after minting tokens: to run on tokens alone, set `AnonymousRole = "none"` (or `"readonly"`) before removing the credential. The startup log warns when usable tokens exist on a wigo open to anonymous operators, and `Login` and `Password` must both be set, since one without the other guards nothing and is reported at startup too.
 
 **What an anonymous caller may do is its own setting.** It used to be a side effect of whether `Login` was filled in: no `Login` meant everybody could do everything, a `Login` meant nobody could do anything without it, and there was no way to say *anyone may look, only I may act*. `AnonymousRole` in `[Http]` says it directly:
 
 | | |
 |---|---|
-| `""` | Whatever this install already did — everything with no `Login`, nothing with one. The default, so an upgrade changes nothing. |
+| `""` | Whatever this install already did — everything with no complete `Login` and `Password`, nothing with both. The default, so an upgrade changes nothing. |
 | `"none"` | Refused. The credential or a token is required to see anything. |
 | `"readonly"` | Anyone who can reach it may look; only the `Login` or an operator token may change anything. |
 | `"operator"` | Anyone who can reach it may do whatever `AllowWriteActions` permits. |
@@ -770,6 +789,8 @@ The button appears only when there is something behind it: a `Login` has to be c
 
 `GET /api/logout` answers 401 forever. There is no way to tell a browser to drop a basic auth credential; making it ask again, and cancelling that prompt, is what clears it. The interface says so rather than pretending otherwise.
 
+**A token cannot outlive the token that minted it.** When a token mints another through the API, the new one expires no later than its parent, whatever `for` asks, and revoking the parent revokes it too, so lending somebody an operator token `--for=4h` really ends after four hours. An event stream opened with a token is closed at its next heartbeat, at most 25 seconds, once that token is revoked or expired.
+
 A token that is presented and refused does **not** fall back on the shared credential — a revoked token would otherwise still work for anyone who also knows the password. Revoking keeps the row: what it was called and when it was turned off is a question somebody asks later. `LastUsed` is recorded so the tokens nobody uses can be found and revoked.
 
 Both gates apply to writes, and both must say yes: the host has to accept being changed (`AllowWriteActions`), and the caller has to be an operator. Forwarding to a remote is checked the same way, so reaching through this host is not a way around the check that just failed.
@@ -782,7 +803,13 @@ The role on its own, deliberately **not** `AllowWriteActions` — that flag is a
 
 Everything is served by `net/http` alone. Handlers return a status and a body rather than writing to the response themselves, which keeps a handler a plain function of its request — testable without a server, and the reason every refusal in the API is a sentence rather than a bare status code.
 
-Requests pass through, outermost first: panic recovery, request logging when `Debug` is on, security headers, gzip when `Gzip` is on, and HTTP basic auth when `Login` is set. The credential is compared in constant time, and it guards the interface, the API and `/metrics` alike.
+Requests pass through, outermost first: panic recovery, request logging when `Debug` is on, security headers, the cross-site write check, gzip when `Gzip` is on, authentication, and the `AllowedHosts` check for anonymous callers. The credential is compared in constant time, and it guards the interface, the API and `/metrics` alike.
+
+**Writes sent by another site are refused.** A browser attaches a cached basic auth credential to any request for this origin, including a form that a page on another site submits, and an open wigo needs no credential at all. So a `POST` that the browser marks as cross-site answers 403 before the credential is looked at: `Sec-Fetch-Site` decides when the browser sends it, otherwise `Origin` has to match `Host`. A request carrying neither header, which is what curl, `wigocli` and a master forwarding a call send, is not affected, and neither are reads. Behind a reverse proxy that rewrites `Host` over plain HTTP, the interface's own writes look cross-site; list the address you browse to in `TrustedOrigins`. Each refusal is logged with the origin and host it saw.
+
+**The address recorded for a write is the one that connected.** Every silence, acknowledgement and disable keeps who made it and from where. `X-Forwarded-For` is read only when the connection comes from one of the `TrustedProxies`, and the record then names both, as in `germain from 203.0.113.7 (proxy 127.0.0.1:51234)`. From any other peer the header is ignored, since anyone can write it.
+
+**Anonymous access can be tied to the names this wigo is known by.** Where anonymous callers have a role, a page on another site can point its own DNS name at this wigo (DNS rebinding) and read the API through a visitor's browser as if it were same-origin; the cross-site write check cannot see it, since `Origin` and `Host` then both carry the attacker's name. Listing the names you use in `AllowedHosts` closes that: an anonymous request addressed to any other name answers 403, and the first refusal per name is logged. IP addresses and `localhost` are always answered, and a caller presenting a credential or a token is answered under any name, since a rebound page cannot send one. It is off by default because turning it on refuses every name not listed, including the ones a master polls this wigo under and the one a reverse proxy passes on in `Host`; list those too. The startup log says when it is off on a wigo that answers anonymous callers. A wigo that requires a credential (`AnonymousRole = "none"`) is not exposed and does not need it.
 
 ### Docker
 
@@ -924,7 +951,7 @@ Example output:
 }
 ```
 
-If the process fails (non-zero exit, timeout), Wigo reports status **500** for that probe. Exit code **12** disables the probe until restart; **13** disables and removes its result.
+If the process fails (non-zero exit, timeout), Wigo reports status **500** for that probe. Only stdout is parsed, stderr goes to the log. Output that does not decode, or a `Status` below 100, is reported as **500** too. On a timeout the probe's whole process group is killed. Exit code **12** disables the probe until restart; **13** disables and removes its result.
 
 Perl probes get `Wigo::Probe` from `lib/`, which `use lib` puts at the **front** of `@INC`. Nothing else lives there: the modules the probes need are Debian packages, named in the `Depends:` line of the .deb — `libjson-perl`, `libnet-dns-perl`, `libnet-ntp-perl`, `libwww-perl`.
 
@@ -1033,6 +1060,8 @@ By default the web interface is at: **`http://[your-ip]:4000/`**
 ### CLI
 
 CLI requires the HTTP API to be enabled locally in `[Http]` (see [Configuration](#configuration)).
+
+It reads the address and the credential from `/etc/wigo/wigo.conf`, which the package makes readable by root only (mode `0640`, group `root`). A non-root user, a monitoring agent for example, needs a group with access to it: `chgrp nagios /etc/wigo/wigo.conf`. Without access, `wigocli` tries the default address with no credential.
 
 ```sh
 /usr/local/wigo/bin/wigocli

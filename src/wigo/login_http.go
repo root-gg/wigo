@@ -51,8 +51,9 @@ func safeReturnPath(next string) string {
 	}
 
 	// A path, not a url : no scheme, no host, and not "//host" either, which a
-	// browser reads as protocol relative and would leave this origin.
-	if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") {
+	// browser reads as protocol relative and would leave this origin. Browsers
+	// read a backslash as a slash, so "/\host" is the same thing.
+	if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.Contains(next, `\`) {
 		return "/"
 	}
 	if parsed, err := url.Parse(next); err != nil || parsed.Scheme != "" || parsed.Host != "" {

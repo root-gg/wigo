@@ -18,6 +18,15 @@ info:
     Reads need whatever `AnonymousRole` grants. Writes need the operator role
     and, when they change this host's own probes, `AllowWriteActions`.
 
+    A write that a browser marks as sent by another site (`Sec-Fetch-Site`, or
+    an `Origin` that does not match `Host` nor an entry of `TrustedOrigins`)
+    answers 403 before any credential is looked at. A client that sends
+    neither header, which is any client that is not a web page, is not
+    concerned.
+
+    Where `AllowedHosts` is set, a caller presenting no credential gets 403
+    when the `Host` it addressed is not listed, an IP address or localhost.
+
 servers:
   - url: /
 
@@ -638,6 +647,9 @@ paths:
         The secret is in the answer and nowhere else : only its sha256 is
         stored. The first token cannot be minted here, since minting needs a
         credential -- `wigo token create` does it from the machine.
+
+        A token minted by another token expires no later than it, whatever
+        `for` asks, and is revoked with it.
       parameters:
         - name: name
           in: query
@@ -645,7 +657,7 @@ paths:
           schema: { type: string }
         - name: role
           in: query
-          schema: { type: string, enum: [readonly, operator], default: operator }
+          schema: { type: string, enum: [readonly, operator], default: readonly }
         - name: for
           in: query
           description: A duration. Absent never expires
@@ -665,7 +677,8 @@ paths:
       summary: Turn one off
       description: |
         The row is kept : what a token was called and when it was turned off is
-        a question somebody asks later.
+        a question somebody asks later. The tokens it minted are revoked with
+        it, and an event stream it opened is closed at its next heartbeat.
       parameters:
         - name: id
           in: path
@@ -1058,6 +1071,9 @@ components:
           ExpiresAt: { type: integer, description: Zero never expires }
           RevokedAt: { type: integer, description: Zero while still good }
           LastUsed: { type: integer, description: Zero until first used }
+          ParentId:
+            type: integer
+            description: The token that minted this one, zero when the credential or the command line did
 
     MintedToken:
       type: object

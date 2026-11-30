@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"strconv"
@@ -127,7 +129,14 @@ func watchInterval(opts docopt.Opts) (time.Duration, error) {
 
 // apiUrlFrom reads where this wigo answers, from its own configuration file.
 func apiUrlFrom(configFile string) (string, error) {
-	config := wigo.NewConfig(configFile)
+	config, err := wigo.LoadConfig(configFile)
+	if errors.Is(err, fs.ErrPermission) {
+		// A user without access to the file still reaches an open local wigo.
+		fmt.Fprintf(os.Stderr, "%s, using the default address\n", err)
+		config = wigo.NewConfig(os.DevNull)
+	} else if err != nil {
+		return "", err
+	}
 	if !config.Http.Enabled {
 		return "", fmt.Errorf("the http server is not enabled in %s, so there is nothing to ask", configFile)
 	}
@@ -164,12 +173,17 @@ func report(client *http.Client, apiUrl string, selection wigo.Selection, probe 
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("wigo answered %d : %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return 0, fmt.Errorf("wigo answered %d : %s", resp.StatusCode, wigo.TerminalSafe(strings.TrimSpace(string(body))))
 	}
 
 	wigoObj, err := wigo.NewWigoFromJson(body, 0)
 	if err != nil {
 		return 0, fmt.Errorf("cannot read what wigo answered : %s", err)
+	}
+
+	// Monitored hosts chose these strings, the terminal must not obey them
+	if !asJson {
+		wigoObj.MakeTerminalSafe()
 	}
 
 	// One probe was asked for : nothing else is the answer, filters included.

@@ -106,9 +106,17 @@ func dependenciesOf(hostname string, group string) []string {
 // That is the safe direction of the two : a typo then costs noise, where the
 // other way round it would silently cost the alert.
 func downParentOf(hostname string, group string) (string, bool) {
-	for _, parent := range dependenciesOf(hostname, group) {
-		found := GetLocalWigo().FindRemoteWigoByHostname(parent)
-		if found == nil {
+	parents := dependenciesOf(hostname, group)
+	if len(parents) == 0 {
+		return "", false
+	}
+
+	local := GetLocalWigo()
+	scope := topLevelRemoteOf(hostname)
+
+	for _, parent := range parents {
+		found := local.FindRemoteWigoByHostname(parent)
+		if found == nil || !mayVouchFor(local, scope, found) {
 			continue
 		}
 
@@ -118,6 +126,34 @@ func downParentOf(hostname string, group string) (string, bool) {
 	}
 
 	return "", false
+}
+
+// mayVouchFor tells whether a parent's liveness can be believed for a host :
+// this wigo watches the parent itself, or the parent sits under the remote that
+// reports the host. Otherwise any remote could invent a dead parent and quiet
+// every host behind it.
+func mayVouchFor(local *Wigo, scope *Wigo, parent *Wigo) bool {
+	if parent == local {
+		return true
+	}
+	if top, ok := local.RemoteWigos.Get(parent.Uuid); ok && top.(*Wigo) == parent {
+		return true
+	}
+
+	return scope != nil && scope.FindRemoteWigoByHostname(parent.GetHostname()) == parent
+}
+
+// topLevelRemoteOf is the remote this wigo polls or is pushed by that reports
+// hostname, itself or nested.
+func topLevelRemoteOf(hostname string) *Wigo {
+	for item := range GetLocalWigo().RemoteWigos.IterBuffered() {
+		remote := item.Val.(*Wigo)
+		if remote.FindRemoteWigoByHostname(hostname) != nil {
+			return remote
+		}
+	}
+
+	return nil
 }
 
 // heldByDependencies reports whether this notification is about a host that is

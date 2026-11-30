@@ -415,7 +415,7 @@ const api = {
    * @returns {Promise<void>}
    */
   async allowHost(uuid) {
-    await apiClient.post(`/authority/hosts/${uuid}/allow`);
+    await apiClient.post(`/authority/hosts/${encodeURIComponent(uuid)}/allow`);
   },
 
   /**
@@ -424,7 +424,7 @@ const api = {
    * @returns {Promise<void>}
    */
   async revokeHost(uuid) {
-    await apiClient.post(`/authority/hosts/${uuid}/revoke`);
+    await apiClient.post(`/authority/hosts/${encodeURIComponent(uuid)}/revoke`);
   },
 };
 

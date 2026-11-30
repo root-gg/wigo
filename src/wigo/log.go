@@ -1,6 +1,7 @@
 package wigo
 
 import (
+	"io"
 	"log"
 	"os"
 	"strings"
@@ -8,6 +9,23 @@ import (
 )
 
 var logFilehandle *os.File
+
+// singleLineWriter keeps one log call on one line : a value from the network
+// with a line break in it cannot forge a record of its own.
+type singleLineWriter struct {
+	out io.Writer
+}
+
+var lineBreakEscaper = strings.NewReplacer("\r", `\r`, "\n", `\n`)
+
+// The log package hands every record over in one Write, its newline last
+func (this singleLineWriter) Write(record []byte) (int, error) {
+	text := strings.TrimSuffix(string(record), "\n")
+	if _, err := io.WriteString(this.out, lineBreakEscaper.Replace(text)+"\n"); err != nil {
+		return 0, err
+	}
+	return len(record), nil
+}
 
 type Log struct {
 	Date      string
