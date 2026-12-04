@@ -79,6 +79,9 @@ func NewAuthority(config *PushServerConfig) (this *Authority) {
 	if this.privateKey, err = parsePrivateKey(this.key); err != nil {
 		log.Fatalf("Authority : Unable to load private key %s : %s", this.config.SslKey, err)
 	}
+	if bits := this.privateKey.N.BitLen(); bits < minPushKeyBits {
+		log.Printf("Authority : the private key %s is %d bits, replace it with a %d bits one", this.config.SslKey, bits, minPushKeyBits)
+	}
 
 	this.Waiting = make(map[string]string)
 	this.Allowed = make(map[string]string)
@@ -150,6 +153,9 @@ func hashClientSecret(secret string) string {
 	digest := sha256.Sum256([]byte(secret))
 	return hex.EncodeToString(digest[:])
 }
+
+// What generate_cert makes : smaller keys still work, with a warning
+const minPushKeyBits = 4096
 
 // An RSA key in PEM, PKCS#1 ("RSA PRIVATE KEY", what generate_cert writes) or
 // PKCS#8 ("PRIVATE KEY", what openssl writes by default)

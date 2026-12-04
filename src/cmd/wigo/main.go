@@ -739,7 +739,8 @@ func threadHttp(config *wigo.HttpConfig) {
 
 	if config.SslEnabled {
 		log.Println("Http server : starting tls server @ " + address)
-		server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		// TLS 1.3 only : below it the key exchange is not post-quantum
+		server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS13}
 		if err := server.ListenAndServeTLS(config.SslCert, config.SslKey); err != nil {
 			log.Fatalf("Failed to start http server : %s", err)
 		}
