@@ -71,20 +71,13 @@ func NewAuthority(config *PushServerConfig) (this *Authority) {
 		log.Fatal("Authority : Unable to read certificate")
 	}
 
-	// Load CA private key
-	if this.key, err = os.ReadFile(this.config.SslKey); err == nil {
-		if block, _ := pem.Decode(this.key); block != nil {
-			if this.privateKey, err = x509.ParsePKCS1PrivateKey(block.Bytes); err != nil {
-				err = errors.New("Authority : Unable to read decode x509 private key")
-				log.Println(err)
-			}
-		} else {
-			err = errors.New("Authority : Unable to read decode pem private key")
-			log.Println(err)
-		}
-	} else {
-		err = errors.New("Authority : Unable to read private key")
-		log.Println(err)
+	// Load CA private key. It signs every client uuid : without it nobody can
+	// be admitted, and a Hello would have nothing to check signatures against.
+	if this.key, err = os.ReadFile(this.config.SslKey); err != nil {
+		log.Fatalf("Authority : Unable to read private key %s : %s", this.config.SslKey, err)
+	}
+	if this.privateKey, err = parsePrivateKey(this.key); err != nil {
+		log.Fatalf("Authority : Unable to load private key %s : %s", this.config.SslKey, err)
 	}
 
 	this.Waiting = make(map[string]string)
@@ -158,6 +151,27 @@ func hashClientSecret(secret string) string {
 	return hex.EncodeToString(digest[:])
 }
 
+// An RSA key in PEM, PKCS#1 ("RSA PRIVATE KEY", what generate_cert writes) or
+// PKCS#8 ("PRIVATE KEY", what openssl writes by default)
+func parsePrivateKey(pemBytes []byte) (*rsa.PrivateKey, error) {
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		return nil, errors.New("not a PEM file")
+	}
+	if key, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		return key, nil
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, errors.New("neither a PKCS#1 nor a PKCS#8 private key")
+	}
+	key, ok := parsed.(*rsa.PrivateKey)
+	if !ok {
+		return nil, fmt.Errorf("a %T, uuid signatures need an RSA key", parsed)
+	}
+	return key, nil
+}
+
 // Add a client to the waiting list
 func (this *Authority) AddClientToWaitingList(uuid string, hostname string) (err error) {
 	return this.RegisterClient(uuid, hostname, "")
@@ -222,6 +236,24 @@ func (this *Authority) CheckSecretToSign(uuid string, secret string) bool {
 		return false
 	}
 	return this.CheckSecret(uuid, secret)
+}
+
+// Why CheckSecret or CheckSecretToSign refused a client, for the log
+func (this *Authority) SecretRefusal(uuid string, secret string) string {
+	this.lock.RLock()
+	_, bound := this.secrets[uuid]
+	this.lock.RUnlock()
+
+	switch {
+	case !bound && secret == "":
+		return "it sent no secret and RequireClientSecret is on, upgrade it"
+	case !bound:
+		return "it is not bound to a secret yet and RequireClientSecret is on, revoke it and let it register again"
+	case secret == "":
+		return "it sent no secret, but its uuid is bound to one"
+	default:
+		return "its secret does not match"
+	}
 }
 
 // Bind an allowed client that is not bound yet, once it proved itself with

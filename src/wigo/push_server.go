@@ -157,7 +157,7 @@ func (this *PushServer) GetUuidSignature(req HelloRequest, sig *[]byte) (err err
 	}
 	if this.authority.IsAllowed(req.Uuid) {
 		if !this.authority.CheckSecretToSign(req.Uuid, req.Secret) {
-			log.Printf("Push server [client %s] : won't sign your uuid, your secret does not match", req.Hostname)
+			log.Printf("Push server [client %s] : won't sign its uuid, %s", req.Hostname, this.authority.SecretRefusal(req.Uuid, req.Secret))
 			return errors.New("NOT ALLOWED")
 		}
 		log.Printf("Push server [client %s] : sending uuid signature", req.Hostname)
@@ -184,7 +184,7 @@ func (this *PushServer) Hello(req HelloRequest, token *string) (err error) {
 	if this.authority.IsAllowed(req.Uuid) {
 		if err = this.authority.VerifyUuidSignature(req.Uuid, req.UuidSignature); err == nil {
 			if !this.authority.CheckSecret(req.Uuid, req.Secret) {
-				log.Printf("Push server [client %s] : Hello, your secret does not match", req.Hostname)
+				log.Printf("Push server [client %s] : Hello refused, %s", req.Hostname, this.authority.SecretRefusal(req.Uuid, req.Secret))
 				return errors.New("NOT ALLOWED")
 			}
 			this.authority.BindSecret(req.Uuid, req.Secret)

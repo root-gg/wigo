@@ -1,6 +1,8 @@
 package wigo
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -587,5 +589,92 @@ func TestAReadOnlyTokenIsToldToSwapIt(t *testing.T) {
 	}
 	if !strings.Contains(message, "operator token") {
 		t.Errorf("Got %q", message)
+	}
+}
+
+func TestParsePrivateKey(t *testing.T) {
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("Fail to generate an RSA key : %s", err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+	if err != nil {
+		t.Fatalf("Fail to marshal the RSA key : %s", err)
+	}
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("Fail to generate an EC key : %s", err)
+	}
+	ecPkcs8, err := x509.MarshalPKCS8PrivateKey(ecKey)
+	if err != nil {
+		t.Fatalf("Fail to marshal the EC key : %s", err)
+	}
+
+	for name, pemKey := range map[string][]byte{
+		"PKCS#1": pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)}),
+		"PKCS#8": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}),
+	} {
+		key, err := parsePrivateKey(pemKey)
+		if err != nil {
+			t.Errorf("A %s RSA key was refused : %s", name, err)
+		} else if !key.Equal(rsaKey) {
+			t.Errorf("A %s RSA key was read as another key", name)
+		}
+	}
+
+	for name, pemKey := range map[string][]byte{
+		"EC PKCS#8": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: ecPkcs8}),
+		"not PEM":   []byte("not a key"),
+		"garbage":   pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("garbage")}),
+	} {
+		if _, err := parsePrivateKey(pemKey); err == nil {
+			t.Errorf("A %s key was accepted", name)
+		}
+	}
+}
+
+// openssl writes PKCS#8 by default : such a key has to sign and verify uuids
+func TestAuthorityWithAPKCS8Key(t *testing.T) {
+
+	setupTestWigo(t, "databases")
+	authority := newTestAuthority(t)
+
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(authority.privateKey)
+	if err != nil {
+		t.Fatalf("Fail to marshal the key : %s", err)
+	}
+	if err := os.WriteFile(authority.config.SslKey, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}), 0600); err != nil {
+		t.Fatalf("Fail to write the key : %s", err)
+	}
+	reloaded := NewAuthority(authority.config)
+
+	signature, err := reloaded.GetUuidSignature(testClientUuid, "db-1")
+	if err != nil {
+		t.Fatalf("GetUuidSignature() returned an error : %s", err)
+	}
+	if err := reloaded.VerifyUuidSignature(testClientUuid, signature); err != nil {
+		t.Errorf("The signature made with a PKCS#8 key does not verify : %s", err)
+	}
+}
+
+func TestAuthoritySecretRefusal(t *testing.T) {
+
+	setupTestWigo(t, "databases")
+	authority := newTestAuthority(t)
+	authority.RegisterClient(testClientUuid, "db-1", "mine")
+	authority.AllowClient(testClientUuid)
+
+	for _, check := range []struct {
+		uuid, secret, want string
+	}{
+		{otherClientUuid, "", "sent no secret and RequireClientSecret is on"},
+		{otherClientUuid, "some", "not bound to a secret yet"},
+		{testClientUuid, "", "sent no secret, but its uuid is bound"},
+		{testClientUuid, "wrong", "does not match"},
+	} {
+		if got := authority.SecretRefusal(check.uuid, check.secret); !strings.Contains(got, check.want) {
+			t.Errorf("SecretRefusal(%s, %q) = %q, want it to say %q", check.uuid, check.secret, got, check.want)
+		}
 	}
 }
