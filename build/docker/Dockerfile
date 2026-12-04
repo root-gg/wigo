@@ -9,7 +9,7 @@
 # Debian slim plus the Perl modules the shipped probes actually use is the
 # smallest base on which `docker run wigo` does what the name promises.
 
-FROM golang:1-bookworm AS build
+FROM golang:1.27-trixie AS build
 
 WORKDIR /src
 
@@ -31,7 +31,7 @@ RUN CGO_ENABLED=0 go build \
         -o /out/wigocli ./src/cmd/wigocli
 
 
-FROM node:22-bookworm-slim AS frontend
+FROM node:24-trixie-slim AS frontend
 
 # The vite build writes to ../../../public, so the tree has to keep its shape
 WORKDIR /src/src/public
@@ -42,7 +42,7 @@ COPY src/public ./
 RUN npm run build
 
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 # What the probes shipped in probes/examples/ need to run. Without these the
 # container starts and every probe fails, which is worse than not starting.
