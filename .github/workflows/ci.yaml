@@ -35,7 +35,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: 'go.mod'
+          # The latest patch release : go.mod only gives the minimum
+          go-version: '1.27.x'
+          check-latest: true
       - name: Install cross-compilation tools
         run: |
           set -ex

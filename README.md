@@ -138,7 +138,7 @@ HTTP API (used by the web UI and by PULL mode).
 |--------|-------------|
 | `Enabled` | Turn the HTTP server on/off. |
 | `Address`, `Port` | Listen address (e.g. `0.0.0.0`, `4000`). |
-| `SslEnabled` | Use HTTPS. |
+| `SslEnabled` | Use HTTPS, TLS 1.3 only. |
 | `SslCert`, `SslKey` | Paths to the server certificate and private key. |
 | `Login`, `Password` | Optional HTTP Basic Auth for the API. |
 | `AllowWriteActions` | Allow the API to change this host (enable, disable and repitch its probes). **Default `false`** — anyone reaching the dashboard could otherwise switch monitoring off. |
@@ -155,7 +155,7 @@ Central server for PUSH mode (clients connect here).
 |--------|-------------|
 | `Enabled` | Enable the push server. |
 | `Address`, `Port` | Listen address (e.g. `0.0.0.0`, `4001`). |
-| `SslEnabled` | Use TLS (recommended). |
+| `SslEnabled` | Use TLS (recommended), 1.3 only. |
 | `SslCert`, `SslKey` | **CA** certificate and private key (used to sign client UUIDs). |
 | `AllowedClientsFile` | One `uuid hostname` line per allowed client, followed by the SHA-256 of the client's secret once it has sent one. |
 | `AutoAcceptClients` | If true, new clients are accepted without manual approval. |
@@ -284,6 +284,8 @@ written **after** the other `[Notifications]` keys.
 
 ## TLS
 
+The HTTP API and the push channel only speak TLS 1.3, where Go negotiates a hybrid post-quantum key exchange (`X25519MLKEM768`) by default. A client limited to TLS 1.2 cannot connect.
+
 ### HTTPS API (PULL and web UI)
 
 Use a **server** certificate and key so the HTTP API is served over HTTPS.
@@ -302,7 +304,7 @@ You may want to order a certificate from a trusted CA like [Let's Encrypt](https
 
 The **push server** uses a **CA** certificate to sign client UUIDs. Clients use the **server’s** certificate to verify the server.
 
-On the **push server**, generate a CA key pair:
+On the **push server**, generate a CA key pair. `generate_cert` makes 4096 bits RSA keys by default; the push server warns at startup about a smaller one, and replacing it means copying the new certificate to every client again.
 
 ```sh
 /usr/local/wigo/bin/generate_cert -ca=true -duration=876000h0m0s -host "hostnames,ips,..." --rsa-bits=4096

@@ -51,7 +51,7 @@ func NewPushClient(config *PushClientConfig) (this *PushClient, err error) {
 
 	var listener io.ReadWriteCloser
 	if config.SslEnabled {
-		this.tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		this.tlsConfig = &tls.Config{MinVersion: tls.VersionTLS13}
 
 		// Try to load the server certificate
 		if _, err := os.Stat(this.config.SslCert); err == nil {

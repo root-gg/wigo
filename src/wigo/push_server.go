@@ -56,7 +56,8 @@ func NewPushServer(config *PushServerConfig) (this *PushServer) {
 	var listener net.Listener
 	var err error
 	if this.config.SslEnabled {
-		tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+		// TLS 1.3 only : below it the key exchange is not post-quantum
+		tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13}
 		tlsConfig.Certificates = make([]tls.Certificate, 1)
 		tlsConfig.Certificates[0], err = tls.LoadX509KeyPair(this.config.SslCert, this.config.SslKey)
 		if err != nil {
