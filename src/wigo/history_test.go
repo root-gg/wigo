@@ -1,6 +1,7 @@
 package wigo
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -314,47 +315,237 @@ func TestOneHostsMeasurementsDoNotAnswerForAnother(t *testing.T) {
 	}
 }
 
-// A database written before metrics carried a host has to gain the column, and
-// what is already in it was measured here : nothing else could have been.
-func TestAnOlderDatabaseGainsTheHostColumn(t *testing.T) {
+// The one-row-per-point table of 1.1.0 and before moves to the series storage :
+// raw points while they are recent, rollups for all of it.
+func TestALegacyMetricsTableIsMigrated(t *testing.T) {
 	setupHistoryTest(t)
 
 	now := time.Now().Unix()
 
-	// Put it back the way it was, rows included
-	if _, err := LocalWigo.sqlLiteConn.Exec(`DROP TABLE metrics;`); err != nil {
+	createLegacyMetrics(t, true)
+	for _, row := range []struct {
+		host  string
+		value float64
+		at    int64
+	}{
+		{LocalWigo.GetHostname(), 7, now - 60},
+		{LocalWigo.GetHostname(), 3, now - 3*86400},
+		{"behind-nat", 9, now - 60},
+	} {
+		if _, err := LocalWigo.sqlLiteConn.Exec(
+			`INSERT INTO metrics(host,probe,tags,value,at) VALUES(?,'load','load=load1',?,?);`,
+			row.host, row.value, row.at); err != nil {
+			t.Fatalf("Unexpected error : %s", err)
+		}
+	}
+
+	if err := migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname()); err != nil {
+		t.Fatalf("The migration failed : %s", err)
+	}
+
+	recent, err := ProbeMetrics("load", now-3600, now, 300)
+	if err != nil {
 		t.Fatalf("Unexpected error : %s", err)
 	}
-	if _, err := LocalWigo.sqlLiteConn.Exec(`
-		CREATE TABLE metrics (
-			id integer not null primary key,
-			probe text not null,
-			tags text not null,
-			value real not null,
-			at int not null
-		) ;`); err != nil {
+	if len(recent) != 1 || len(recent[0].Points) != 1 || recent[0].Points[0].Value != 7 || recent[0].Tags["load"] != "load1" {
+		t.Errorf("Got %+v, expected the recent point of this host", recent)
+	}
+
+	// Older than the raw retention : only its rollup is left
+	if rows := countMetricRows(t, LocalWigo.GetHostname(), "load"); rows != 1 {
+		t.Errorf("Got %d raw points, expected only the recent one", rows)
+	}
+	week, err := ProbeMetrics("load", now-7*86400, now, 300)
+	if err != nil {
 		t.Fatalf("Unexpected error : %s", err)
 	}
+	if len(week) != 1 || len(week[0].Points) != 2 {
+		t.Errorf("Got %+v, expected both points over the week", week)
+	}
+
+	pushed, err := ProbeMetricsOf("behind-nat", "load", now-3600, now, 300)
+	if err != nil || len(pushed) != 1 || pushed[0].Points[0].Value != 9 {
+		t.Errorf("Got %+v (%v), expected the pushed host kept apart", pushed, err)
+	}
+
+	if hasLegacy, _ := tableHasColumn(LocalWigo.sqlLiteConn, "metrics", "host"); hasLegacy {
+		t.Errorf("Expected the legacy table to be dropped")
+	}
+
+	// It runs at every startup
+	if err := migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname()); err != nil {
+		t.Errorf("Running it again failed : %s", err)
+	}
+}
+
+// Older still, the table had no host : what it holds was measured here.
+func TestALegacyTableWithoutHostIsAttributedToThisHost(t *testing.T) {
+	setupHistoryTest(t)
+
+	now := time.Now().Unix()
+
+	createLegacyMetrics(t, false)
 	if _, err := LocalWigo.sqlLiteConn.Exec(
 		`INSERT INTO metrics(probe,tags,value,at) VALUES('load','',7,?);`, now-60); err != nil {
 		t.Fatalf("Unexpected error : %s", err)
 	}
 
-	if err := migrateMetricsHost(LocalWigo.sqlLiteConn, LocalWigo.GetHostname()); err != nil {
+	if err := migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname()); err != nil {
 		t.Fatalf("The migration failed : %s", err)
 	}
 
-	series, err := ProbeMetricsOf(LocalWigo.GetHostname(), "load", now-3600, now, 300)
+	series, err := ProbeMetrics("load", now-3600, now, 300)
 	if err != nil {
 		t.Fatalf("Unexpected error : %s", err)
 	}
 	if len(series) != 1 || len(series[0].Points) != 1 || series[0].Points[0].Value != 7 {
 		t.Errorf("Got %+v, expected the old row attributed to this host", series)
 	}
+}
 
-	// Twice is not an error : it runs at every startup.
-	if err := migrateMetricsHost(LocalWigo.sqlLiteConn, LocalWigo.GetHostname()); err != nil {
-		t.Errorf("Running it again failed : %s", err)
+func createLegacyMetrics(t *testing.T, withHost bool) {
+	t.Helper()
+
+	host := ""
+	if withHost {
+		host = "host text not null default '',"
+	}
+
+	if _, err := LocalWigo.sqlLiteConn.Exec(`
+		CREATE TABLE metrics (
+			id integer not null primary key,
+			` + host + `
+			probe text not null,
+			tags text not null,
+			value real not null,
+			at int not null
+		) ;
+		CREATE INDEX metrics_lookup ON metrics(probe, tags, at) ;`); err != nil {
+		t.Fatalf("Unexpected error : %s", err)
+	}
+	t.Cleanup(func() { _, _ = LocalWigo.sqlLiteConn.Exec(`DROP TABLE IF EXISTS metrics;`) })
+}
+
+// Past the raw retention a week is still there, folded in rollups that keep the
+// spike the average hides.
+func TestOlderPointsAreReadFromTheRollups(t *testing.T) {
+	setupHistoryTest(t)
+
+	now := time.Now().Unix()
+	old := now - 4*86400
+	for i, value := range []float64{1, 100, 1} {
+		recordAt(t, "load", old+int64(i)*60, metric(value, nil))
+	}
+	recordAt(t, "load", now-60, metric(2, nil))
+
+	dropAgedMetrics()
+
+	if rows := countMetricRows(t, LocalWigo.GetHostname(), "load"); rows != 1 {
+		t.Errorf("Got %d raw points, expected the old ones folded away", rows)
+	}
+
+	series, err := ProbeMetrics("load", now-7*86400, now, 300)
+	if err != nil {
+		t.Fatalf("Unexpected error : %s", err)
+	}
+	if len(series) != 1 {
+		t.Fatalf("Got %+v", series)
+	}
+
+	highest := float64(0)
+	for _, point := range series[0].Points {
+		if point.Max > highest {
+			highest = point.Max
+		}
+	}
+	if highest != 100 {
+		t.Errorf("Got %+v, expected the spike in the rollups", series[0].Points)
+	}
+
+	// A window that old has nothing raw left to read, even with fine buckets
+	window, err := ProbeMetrics("load", old-60, old+3600, 300)
+	if err != nil {
+		t.Fatalf("Unexpected error : %s", err)
+	}
+	if len(window) != 1 || len(window[0].Points) == 0 {
+		t.Errorf("Got %+v, expected the rollups to answer", window)
+	}
+}
+
+// The same measurement written twice, after a restart forgot it was seen, is
+// not counted twice in its rollup.
+func TestARepeatedPointIsNotCountedTwice(t *testing.T) {
+	setupHistoryTest(t)
+
+	at := (time.Now().Unix()/metricsRollupStep)*metricsRollupStep - metricsRollupStep
+	recordAt(t, "load", at, metric(10, nil))
+	recordAt(t, "load", at, metric(10, nil))
+	recordAt(t, "load", at+60, metric(20, nil))
+
+	var count int
+	var sum float64
+	if err := LocalWigo.sqlLiteConn.QueryRow(`SELECT count, sum FROM metric_rollups;`).Scan(&count, &sum); err != nil {
+		t.Fatalf("Unexpected error : %s", err)
+	}
+	if count != 2 || sum != 30 {
+		t.Errorf("Got count %d and sum %v, expected 2 and 30", count, sum)
+	}
+}
+
+// A graph used to hold the database lock for as long as it read, and a week of
+// a busy probe stopped every push and every other graph meanwhile.
+func TestAReadDoesNotWaitForTheWriteLock(t *testing.T) {
+	setupHistoryTest(t)
+
+	now := time.Now().Unix()
+	recordAt(t, "load", now-60, metric(1, nil))
+
+	LocalWigo.sqlLiteLock.Lock()
+	defer LocalWigo.sqlLiteLock.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := ProbeMetrics("load", now-3600, now, 300)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Unexpected error : %s", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("The read waited for the write lock")
+	}
+}
+
+// A window of a series has to be one range of the key, never a scan of a probe
+// across every host : that scan is what froze the graphs on a master.
+func TestReadsAreRangesOfTheKey(t *testing.T) {
+	setupHistoryTest(t)
+
+	for _, table := range []string{"metric_points", "metric_rollups"} {
+		rows, err := LocalWigo.sqlLiteConn.Query(
+			`EXPLAIN QUERY PLAN SELECT s.tags, count(*) FROM metric_series s JOIN ` + table + ` x ON x.series = s.id
+			 WHERE s.host = 'h' AND s.probe = 'p' AND x.at >= 1 AND x.at <= 2 GROUP BY s.tags;`)
+		if err != nil {
+			t.Fatalf("Unexpected error : %s", err)
+		}
+
+		plan := ""
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatalf("Unexpected error : %s", err)
+			}
+			plan += detail + "\n"
+		}
+		rows.Close()
+
+		if !strings.Contains(plan, "PRIMARY KEY (series=? AND at>? AND at<?)") || !strings.Contains(plan, "(host=? AND probe=?)") {
+			t.Errorf("Got plan %q for %s, expected a range of the key", plan, table)
+		}
 	}
 }
 
@@ -490,7 +681,8 @@ func countMetricRows(t *testing.T, hostname string, probe string) int {
 
 	var count int
 	row := LocalWigo.sqlLiteConn.QueryRow(
-		`SELECT count(*) FROM metrics WHERE host = ? AND probe = ?;`, hostname, probe)
+		`SELECT count(*) FROM metric_points p JOIN metric_series s ON s.id = p.series
+		 WHERE s.host = ? AND s.probe = ?;`, hostname, probe)
 	if err := row.Scan(&count); err != nil {
 		t.Fatalf("Unexpected error : %s", err)
 	}

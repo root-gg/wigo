@@ -131,6 +131,21 @@ func NewWigo(config *Config) (this *Wigo, err error) {
 	return
 }
 
+// sqliteDSN sets the pragmas on every pooled connection; WAL lets reads run
+// alongside writes.
+func sqliteDSN(path string) string {
+	if path == ":memory:" || strings.Contains(path, "_journal_mode") {
+		return path
+	}
+
+	separator := "?"
+	if strings.Contains(path, "?") {
+		separator = "&"
+	}
+
+	return path + separator + "_busy_timeout=5000&_journal_mode=WAL&_synchronous=NORMAL"
+}
+
 func InitWigo() (err error) {
 	// Args
 	usage := fmt.Sprintf(`wigo %s
@@ -202,7 +217,7 @@ Options:
 
 	// SqlLite
 	LocalWigo.sqlLiteLock = new(sync.Mutex)
-	LocalWigo.sqlLiteConn, err = sql.Open("sqlite", LocalWigo.config.Global.Database)
+	LocalWigo.sqlLiteConn, err = sql.Open("sqlite", sqliteDSN(LocalWigo.config.Global.Database))
 	if err != nil {
 		log.Fatalf("Fail to init sqllite database %s : %s", LocalWigo.config.Global.Database, err)
 	}
@@ -235,22 +250,13 @@ Options:
 		log.Fatalf("Fail to create table in sqlite database : %s\n", err)
 	}
 
-	// A database written before metrics carried a host has to gain the column,
-	// and its rows have to be attributed to this host : nothing else could have
-	// been recorded then.
-	if err = migrateMetricsHost(LocalWigo.sqlLiteConn, LocalWigo.GetHostname()); err != nil {
+	if err = migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname()); err != nil {
 		log.Fatalf("Fail to migrate the metrics table : %s\n", err)
 	}
 
 	_, err = LocalWigo.sqlLiteConn.Exec(createStatusChangesTable)
 	if err != nil {
 		log.Fatalf("Fail to create table in sqlite database : %s\n", err)
-	}
-
-	// Configure SQLite busy timeout to handle concurrent access
-	_, err = LocalWigo.sqlLiteConn.Exec("PRAGMA busy_timeout = 5000")
-	if err != nil {
-		log.Fatalf("Fail to configure sqlite busy_timeout : %s\n", err)
 	}
 
 	// Launch cleaning routing

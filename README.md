@@ -621,7 +621,9 @@ These are decided **where the notifications are sent**, which on a fleet is the 
 
 A probe reports a load average, a disk usage, a queue length, and until now all of it was thrown away the moment the next run replaced it — unless an OpenTSDB was configured. Which meant the answer to *was it already climbing an hour ago* was no, and getting one meant deploying a time series database next to a monitoring tool that already has one open.
 
-It is now written to the SQLite that is already there, bounded by `MetricsRetentionDays` (7 by default, `0` to keep none). A week of a machine running twenty probes is around **35 MB**, and reading that whole week back takes about 30 ms.
+It is now written to the SQLite that is already there, bounded by `MetricsRetentionDays` (7 by default, `0` to keep none). Points are kept raw for two days and folded into 5 minute rollups (average, min, max) for the whole retention. A week of a machine reporting 400 series, `iostat` included, is around **25 MB**, and reading a week of its 374 `iostat` series back takes under a second.
+
+The database runs in WAL mode, so a graph being read never holds up the probes and pushes being written. A database from 1.1.0 or before is moved to this storage once, at startup: about 10 seconds for 3 million points.
 
 | Endpoint | |
 |---|---|

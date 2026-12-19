@@ -57,6 +57,9 @@ func TestMain(m *testing.M) {
 	if _, err := conn.Exec(createStatusChangesTable); err != nil {
 		log.Fatalf("Fail to create the status changes table : %s", err)
 	}
+	// Each connection to :memory: is a database of its own
+	conn.SetMaxOpenConns(1)
+
 	LocalWigo.sqlLiteLock = new(sync.Mutex)
 	LocalWigo.sqlLiteConn = conn
 
@@ -113,9 +116,12 @@ func setupTestWigo(t *testing.T, group string) *Wigo {
 	if _, err := LocalWigo.sqlLiteConn.Exec(`DELETE FROM api_tokens`); err != nil {
 		t.Fatalf("Fail to clean the api tokens table : %s", err)
 	}
-	if _, err := LocalWigo.sqlLiteConn.Exec(`DELETE FROM metrics`); err != nil {
-		t.Fatalf("Fail to clean the metrics table : %s", err)
+	for _, table := range []string{"metric_points", "metric_rollups", "metric_series"} {
+		if _, err := LocalWigo.sqlLiteConn.Exec(`DELETE FROM ` + table); err != nil {
+			t.Fatalf("Fail to clean the %s table : %s", table, err)
+		}
 	}
+	metricSeriesIds = make(map[string]int64)
 	if _, err := LocalWigo.sqlLiteConn.Exec(`DELETE FROM status_changes`); err != nil {
 		t.Fatalf("Fail to clean the status changes table : %s", err)
 	}
