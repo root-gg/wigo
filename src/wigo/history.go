@@ -1,6 +1,7 @@
 package wigo
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -42,62 +43,135 @@ import (
 
 const defaultMetricsRetentionDays = 7
 
-// Rows carry the host they were measured on. Local ones say so too rather than
-// leaving it empty : a column that means "here" for some rows and names a host
-// for others is one every later query has to remember to special case.
+// Points reference their series by id (repeating host, probe and tags cost 175
+// bytes a row). Raw points for metricsRawRetention, rollups for the whole
+// retention. Keyed on (series, at), so a window is one range of the table.
 const createMetricsTable = `
-    CREATE TABLE IF NOT EXISTS metrics (
+    CREATE TABLE IF NOT EXISTS metric_series (
         id integer not null primary key,
-        host text not null default '',
+        host text not null,
         probe text not null,
         tags text not null,
-        value real not null,
-        at int not null
+        UNIQUE (host, probe, tags)
     ) ;
-    CREATE INDEX IF NOT EXISTS metrics_lookup ON metrics(host, probe, tags, at) ;
+    CREATE TABLE IF NOT EXISTS metric_points (
+        series integer not null,
+        at int not null,
+        value real not null,
+        PRIMARY KEY (series, at)
+    ) WITHOUT ROWID ;
+    CREATE TABLE IF NOT EXISTS metric_rollups (
+        series integer not null,
+        at int not null,
+        count int not null,
+        sum real not null,
+        min real not null,
+        max real not null,
+        PRIMARY KEY (series, at)
+    ) WITHOUT ROWID ;
     `
 
-// migrateMetricsHost adds the column to a table written before it existed, and
-// attributes what is already in there to this host -- which is what it was,
-// since nothing else could be recorded then.
-func migrateMetricsHost(db *sql.DB, hostname string) error {
-	rows, err := db.Query(`PRAGMA table_info(metrics);`)
+// Seconds a rollup covers
+const metricsRollupStep = 300
+
+// Raw points kept long enough to draw 24h from them, capped by the retention
+const metricsRawRetention = 2 * 86400
+
+// Known series ids, guarded by sqlLiteLock
+var metricSeriesIds = make(map[string]int64)
+
+func metricSeriesKey(hostname string, probe string, tags string) string {
+	return hostname + "\x00" + probe + "\x00" + tags
+}
+
+// migrateLegacyMetrics moves the metrics table of 1.1.0 and before to the series
+// storage, then drops it. Rows without a host were measured here.
+func migrateLegacyMetrics(db *sql.DB, hostname string) error {
+	var legacy int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'metrics';`).Scan(&legacy); err != nil {
+		return err
+	}
+	if legacy == 0 {
+		return nil
+	}
+
+	hasHost, err := tableHasColumn(db, "metrics", "host")
 	if err != nil {
 		return err
 	}
 
-	found := false
+	var rows int64
+	if err := db.QueryRow(`SELECT count(*) FROM metrics;`).Scan(&rows); err != nil {
+		return err
+	}
+
+	log.Printf("Metrics : moving %d points to the series storage, this runs once", rows)
+	started := time.Now()
+
+	transaction, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = transaction.Rollback() }()
+
+	if !hasHost {
+		if _, err := transaction.Exec(`ALTER TABLE metrics ADD COLUMN host text not null default '';`); err != nil {
+			return err
+		}
+	}
+	if _, err := transaction.Exec(`UPDATE metrics SET host = ? WHERE host = '';`, hostname); err != nil {
+		return err
+	}
+
+	statements := []struct {
+		query string
+		args  []interface{}
+	}{
+		{`INSERT OR IGNORE INTO metric_series(host, probe, tags) SELECT DISTINCT host, probe, tags FROM metrics;`, nil},
+		{`INSERT OR IGNORE INTO metric_points(series, at, value)
+		  SELECT s.id, m.at, m.value FROM metrics m
+		  JOIN metric_series s ON s.host = m.host AND s.probe = m.probe AND s.tags = m.tags
+		  WHERE m.at >= ?;`, []interface{}{time.Now().Unix() - metricsRawRetentionSeconds()}},
+		{`INSERT OR IGNORE INTO metric_rollups(series, at, count, sum, min, max)
+		  SELECT s.id, (m.at / ?) * ?, count(*), sum(m.value), min(m.value), max(m.value) FROM metrics m
+		  JOIN metric_series s ON s.host = m.host AND s.probe = m.probe AND s.tags = m.tags
+		  GROUP BY s.id, (m.at / ?) * ?;`, []interface{}{metricsRollupStep, metricsRollupStep, metricsRollupStep, metricsRollupStep}},
+		{`DROP TABLE metrics;`, nil},
+	}
+
+	for _, statement := range statements {
+		if _, err := transaction.Exec(statement.query, statement.args...); err != nil {
+			return err
+		}
+	}
+
+	if err := transaction.Commit(); err != nil {
+		return err
+	}
+
+	log.Printf("Metrics : moved in %s, the space freed is reused rather than given back", time.Since(started).Round(time.Millisecond))
+
+	return nil
+}
+
+func tableHasColumn(db *sql.DB, table string, column string) (bool, error) {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?);`, table)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
 	for rows.Next() {
-		var index int
-		var name, kind string
-		var notNull, primaryKey int
-		var fallback interface{}
-
-		if err := rows.Scan(&index, &name, &kind, &notNull, &fallback, &primaryKey); err != nil {
-			continue
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return false, err
 		}
-		if name == "host" {
-			found = true
+		if name == column {
+			return true, nil
 		}
 	}
-	rows.Close()
 
-	if found {
-		return nil
-	}
-
-	if _, err := db.Exec(`ALTER TABLE metrics ADD COLUMN host text not null default '';`); err != nil {
-		return err
-	}
-
-	// Everything already there was measured here
-	if _, err := db.Exec(`UPDATE metrics SET host = ? WHERE host = '';`, hostname); err != nil {
-		return err
-	}
-
-	_, err = db.Exec(`CREATE INDEX IF NOT EXISTS metrics_lookup ON metrics(host, probe, tags, at) ;`)
-
-	return err
+	return false, rows.Err()
 }
 
 // MetricPoint is one measurement, or one bucket of them.
@@ -128,6 +202,15 @@ func metricsRetentionDays() int {
 	}
 
 	return days
+}
+
+func metricsRawRetentionSeconds() int64 {
+	retention := int64(metricsRetentionDays()) * 86400
+	if retention < metricsRawRetention {
+		return retention
+	}
+
+	return metricsRawRetention
 }
 
 // RecordProbeMetrics writes down what a probe just measured.
@@ -172,14 +255,8 @@ func RecordProbeMetricsOf(hostname string, result *ProbeResult) {
 		return
 	}
 
-	statement, err := transaction.Prepare(
-		`INSERT INTO metrics(host,probe,tags,value,at) VALUES(?,?,?,?,?);`)
-	if err != nil {
-		_ = transaction.Rollback()
-		log.Printf("Unable to record the metrics of probe %s : %s", result.Name, err)
-		return
-	}
-	defer statement.Close()
+	// Ids created here only become known once committed
+	created := make(map[string]int64)
 
 	for _, entry := range values {
 		metric, ok := entry.(map[string]interface{})
@@ -192,7 +269,22 @@ func RecordProbeMetricsOf(hostname string, result *ProbeResult) {
 			continue
 		}
 
-		if _, err := statement.Exec(hostname, result.Name, encodeMetricTags(metric["Tags"]), value, at); err != nil {
+		tags := encodeMetricTags(metric["Tags"])
+		key := metricSeriesKey(hostname, result.Name, tags)
+		series, known := metricSeriesIds[key]
+		if !known {
+			series, known = created[key]
+		}
+		if !known {
+			if series, err = metricSeriesId(transaction, hostname, result.Name, tags); err != nil {
+				_ = transaction.Rollback()
+				log.Printf("Unable to record the metrics of probe %s : %s", result.Name, err)
+				return
+			}
+			created[key] = series
+		}
+
+		if err := recordMetricPoint(transaction, series, at, value); err != nil {
 			_ = transaction.Rollback()
 			log.Printf("Unable to record the metrics of probe %s : %s", result.Name, err)
 			return
@@ -201,7 +293,51 @@ func RecordProbeMetricsOf(hostname string, result *ProbeResult) {
 
 	if err := transaction.Commit(); err != nil {
 		log.Printf("Unable to record the metrics of probe %s : %s", result.Name, err)
+		return
 	}
+
+	for key, series := range created {
+		metricSeriesIds[key] = series
+	}
+}
+
+func metricSeriesId(transaction *sql.Tx, hostname string, probe string, tags string) (int64, error) {
+	if _, err := transaction.Exec(
+		`INSERT INTO metric_series(host, probe, tags) VALUES(?, ?, ?) ON CONFLICT(host, probe, tags) DO NOTHING;`,
+		hostname, probe, tags); err != nil {
+		return 0, err
+	}
+
+	var series int64
+	err := transaction.QueryRow(
+		`SELECT id FROM metric_series WHERE host = ? AND probe = ? AND tags = ?;`,
+		hostname, probe, tags).Scan(&series)
+
+	return series, err
+}
+
+// recordMetricPoint writes the point and folds it into its rollup, once only
+func recordMetricPoint(transaction *sql.Tx, series int64, at int64, value float64) error {
+	written, err := transaction.Exec(
+		`INSERT INTO metric_points(series, at, value) VALUES(?, ?, ?) ON CONFLICT(series, at) DO NOTHING;`,
+		series, at, value)
+	if err != nil {
+		return err
+	}
+	if count, err := written.RowsAffected(); err != nil || count == 0 {
+		return err
+	}
+
+	_, err = transaction.Exec(
+		`INSERT INTO metric_rollups(series, at, count, sum, min, max) VALUES(?, ?, 1, ?, ?, ?)
+		 ON CONFLICT(series, at) DO UPDATE SET
+		     count = count + 1,
+		     sum = sum + excluded.sum,
+		     min = min(min, excluded.min),
+		     max = max(max, excluded.max);`,
+		series, (at/metricsRollupStep)*metricsRollupStep, value, value, value)
+
+	return err
 }
 
 // encodeMetricTags turns a probe's tags into the one string that identifies a
@@ -259,6 +395,12 @@ func ProbeMetrics(probe string, since int64, until int64, points int) ([]MetricS
 // ProbeMetricsOf is the same question asked about a named host, which is how a
 // master answers for a client that pushes to it.
 func ProbeMetricsOf(hostname string, probe string, since int64, until int64, points int) ([]MetricSeries, error) {
+	return probeMetricsContext(context.Background(), hostname, probe, since, until, points)
+}
+
+// probeMetricsContext reads without sqlLiteLock, WAL keeps reads and writes
+// apart. Holding it used to freeze pushes and graphs during a long read.
+func probeMetricsContext(ctx context.Context, hostname string, probe string, since int64, until int64, points int) ([]MetricSeries, error) {
 	if LocalWigo == nil || LocalWigo.sqlLiteConn == nil {
 		return nil, fmt.Errorf("no database to read metrics from")
 	}
@@ -281,18 +423,34 @@ func ProbeMetricsOf(hostname string, probe string, since int64, until int64, poi
 		bucket = 1
 	}
 
-	LocalWigo.sqlLiteLock.Lock()
-	rows, err := LocalWigo.sqlLiteConn.Query(
-		`SELECT tags, (at / ?) * ? AS bucket, avg(value), min(value), max(value)
-		 FROM metrics
-		 WHERE host = ? AND probe = ? AND at >= ? AND at <= ?
-		 GROUP BY tags, bucket
-		 ORDER BY tags, bucket;`,
-		bucket, bucket, hostname, probe, since, until)
+	// Rollups once a bucket spans one, or once the raw points are gone
+	query := `SELECT s.tags, (p.at / ?) * ? AS bucket, avg(p.value), min(p.value), max(p.value)
+		 FROM metric_series s JOIN metric_points p ON p.series = s.id
+		 WHERE s.host = ? AND s.probe = ? AND p.at >= ? AND p.at <= ?
+		 GROUP BY s.tags, bucket
+		 ORDER BY s.tags, bucket;`
+	from := since
+
+	if bucket >= metricsRollupStep || since < time.Now().Unix()-metricsRawRetentionSeconds() {
+		if bucket < metricsRollupStep {
+			bucket = metricsRollupStep
+		}
+
+		query = `SELECT s.tags, (r.at / ?) * ? AS bucket, sum(r.sum) / sum(r.count), min(r.min), max(r.max)
+		 FROM metric_series s JOIN metric_rollups r ON r.series = s.id
+		 WHERE s.host = ? AND s.probe = ? AND r.at >= ? AND r.at <= ?
+		 GROUP BY s.tags, bucket
+		 ORDER BY s.tags, bucket;`
+
+		// The rollup the window starts in
+		from = (since / metricsRollupStep) * metricsRollupStep
+	}
+
+	rows, err := LocalWigo.sqlLiteConn.QueryContext(ctx, query, bucket, bucket, hostname, probe, from, until)
 	if err != nil {
-		LocalWigo.sqlLiteLock.Unlock()
 		return nil, err
 	}
+	defer rows.Close()
 
 	byTags := make(map[string]*MetricSeries)
 	order := make([]string, 0)
@@ -319,11 +477,7 @@ func ProbeMetricsOf(hostname string, probe string, since int64, until int64, poi
 		series.Points = append(series.Points, point)
 	}
 
-	err = rows.Err()
-	rows.Close()
-	LocalWigo.sqlLiteLock.Unlock()
-
-	if err != nil {
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 
@@ -375,9 +529,33 @@ func dropAgedMetrics() {
 	LocalWigo.sqlLiteLock.Lock()
 	defer LocalWigo.sqlLiteLock.Unlock()
 
-	if _, err := LocalWigo.sqlLiteConn.Exec(`DELETE FROM metrics WHERE at < ? OR at > ?;`, oldest, newest); err != nil {
-		log.Printf("Fail to drop the aged metrics : %s", err)
+	// Through the series, each delete is a range of the key, not a table scan
+	statements := []struct {
+		query string
+		limit int64
+	}{
+		{`DELETE FROM metric_points WHERE series IN (SELECT id FROM metric_series) AND at < ?;`, now - metricsRawRetentionSeconds()},
+		{`DELETE FROM metric_points WHERE series IN (SELECT id FROM metric_series) AND at > ?;`, newest},
+		{`DELETE FROM metric_rollups WHERE series IN (SELECT id FROM metric_series) AND at < ?;`, oldest},
+		{`DELETE FROM metric_rollups WHERE series IN (SELECT id FROM metric_series) AND at > ?;`, newest},
 	}
+
+	for _, statement := range statements {
+		if _, err := LocalWigo.sqlLiteConn.Exec(statement.query, statement.limit); err != nil {
+			log.Printf("Fail to drop the aged metrics : %s", err)
+			return
+		}
+	}
+
+	// A series nothing is left of, a probe or a host gone
+	if _, err := LocalWigo.sqlLiteConn.Exec(
+		`DELETE FROM metric_series
+		 WHERE NOT EXISTS (SELECT 1 FROM metric_rollups r WHERE r.series = metric_series.id)
+		   AND NOT EXISTS (SELECT 1 FROM metric_points p WHERE p.series = metric_series.id);`); err != nil {
+		log.Printf("Fail to drop the aged metric series : %s", err)
+	}
+
+	metricSeriesIds = make(map[string]int64)
 }
 
 // ProbeHistory is what the metrics endpoint answers.
@@ -416,7 +594,7 @@ func localMetricsFor(hostname string, r *http.Request) (int, string) {
 		return 400, err.Error()
 	}
 
-	series, err := ProbeMetricsOf(hostname, probe, since, until, points)
+	series, err := probeMetricsContext(r.Context(), hostname, probe, since, until, points)
 	if err != nil {
 		return 400, err.Error()
 	}
