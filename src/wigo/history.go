@@ -84,9 +84,23 @@ func metricSeriesKey(hostname string, probe string, tags string) string {
 	return hostname + "\x00" + probe + "\x00" + tags
 }
 
-// migrateLegacyMetrics moves the metrics table of 1.1.0 and before to the series
-// storage, then drops it. Rows without a host were measured here.
-func migrateLegacyMetrics(db *sql.DB, hostname string) error {
+// Legacy rows moved per transaction, each one holding sqlLiteLock briefly
+const legacyMetricsBatch = 50000
+
+// StartLegacyMetricsMigration moves the metrics table of 1.1.0 and before in the
+// background: done at startup, 37 M rows kept the HTTP server down for minutes.
+func StartLegacyMetricsMigration() {
+	go func() {
+		if err := migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname(), legacyMetricsBatch); err != nil {
+			log.Printf("Fail to migrate the legacy metrics, resuming at next start : %s", err)
+		}
+	}()
+}
+
+// migrateLegacyMetrics moves the legacy table to the series storage, newest rows
+// first, then drops it. Each batch deletes what it moved, so a restart resumes
+// where it stopped. Rows without a host were measured here.
+func migrateLegacyMetrics(db *sql.DB, hostname string, batch int64) error {
 	var legacy int
 	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'metrics';`).Scan(&legacy); err != nil {
 		return err
@@ -95,18 +109,99 @@ func migrateLegacyMetrics(db *sql.DB, hostname string) error {
 		return nil
 	}
 
+	if metricsRetentionDays() == 0 {
+		return withDatabaseLock(func() error {
+			_, err := db.Exec(`DROP TABLE metrics;`)
+			return err
+		})
+	}
+
 	hasHost, err := tableHasColumn(db, "metrics", "host")
 	if err != nil {
 		return err
 	}
 
-	var rows int64
-	if err := db.QueryRow(`SELECT count(*) FROM metrics;`).Scan(&rows); err != nil {
+	// No index left to maintain on every delete, and ADD COLUMN is instant
+	err = withDatabaseLock(func() error {
+		if _, err := db.Exec(`DROP INDEX IF EXISTS metrics_lookup;`); err != nil {
+			return err
+		}
+		if !hasHost {
+			_, err := db.Exec(`ALTER TABLE metrics ADD COLUMN host text not null default '';`)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 
-	log.Printf("Metrics : moving %d points to the series storage, this runs once", rows)
+	var low, high sql.NullInt64
+	if err := db.QueryRow(`SELECT min(id), max(id) FROM metrics;`).Scan(&low, &high); err != nil {
+		return err
+	}
+
 	started := time.Now()
+	if low.Valid {
+		log.Printf("Metrics : moving about %d legacy points to the series storage, newest first", high.Int64-low.Int64+1)
+	}
+
+	lastReport := time.Now()
+	for top := high.Int64; low.Valid && top >= low.Int64; top -= batch {
+		if err := withDatabaseLock(func() error {
+			return moveLegacyMetrics(db, hostname, top-batch, top)
+		}); err != nil {
+			return err
+		}
+
+		if time.Since(lastReport) > 30*time.Second {
+			log.Printf("Metrics : %d%% of the legacy points moved", (high.Int64-top)*100/(high.Int64-low.Int64+1))
+			lastReport = time.Now()
+		}
+	}
+
+	err = withDatabaseLock(func() error {
+		_, err := db.Exec(`DROP TABLE metrics;`)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	log.Printf("Metrics : legacy points moved in %s, the space freed is reused rather than given back", time.Since(started).Round(time.Millisecond))
+
+	return nil
+}
+
+// moveLegacyMetrics moves the legacy rows with bottom < id <= top. Rollups are
+// added to, since a bucket can straddle two batches.
+func moveLegacyMetrics(db *sql.DB, hostname string, bottom int64, top int64) error {
+	now := time.Now().Unix()
+	join := `FROM metrics m JOIN metric_series s
+		  ON s.host = COALESCE(NULLIF(m.host, ''), ?) AND s.probe = m.probe AND s.tags = m.tags
+		  WHERE m.id > ? AND m.id <= ?`
+
+	statements := []struct {
+		query string
+		args  []interface{}
+	}{
+		{`INSERT OR IGNORE INTO metric_series(host, probe, tags)
+		  SELECT DISTINCT COALESCE(NULLIF(host, ''), ?), probe, tags FROM metrics WHERE id > ? AND id <= ?;`,
+			[]interface{}{hostname, bottom, top}},
+		{`INSERT OR IGNORE INTO metric_points(series, at, value) SELECT s.id, m.at, m.value ` + join + ` AND m.at >= ?;`,
+			[]interface{}{hostname, bottom, top, now - metricsRawRetentionSeconds()}},
+		{`INSERT INTO metric_rollups(series, at, count, sum, min, max)
+		  SELECT s.id, (m.at / ?) * ?, count(*), sum(m.value), min(m.value), max(m.value) ` + join + ` AND m.at >= ?
+		  GROUP BY s.id, (m.at / ?) * ?
+		  ON CONFLICT(series, at) DO UPDATE SET
+		      count = count + excluded.count,
+		      sum = sum + excluded.sum,
+		      min = min(min, excluded.min),
+		      max = max(max, excluded.max);`,
+			[]interface{}{metricsRollupStep, metricsRollupStep, hostname, bottom, top,
+				now - int64(metricsRetentionDays())*86400, metricsRollupStep, metricsRollupStep}},
+		{`DELETE FROM metrics WHERE id > ? AND id <= ?;`, []interface{}{bottom, top}},
+	}
 
 	transaction, err := db.Begin()
 	if err != nil {
@@ -114,44 +209,20 @@ func migrateLegacyMetrics(db *sql.DB, hostname string) error {
 	}
 	defer func() { _ = transaction.Rollback() }()
 
-	if !hasHost {
-		if _, err := transaction.Exec(`ALTER TABLE metrics ADD COLUMN host text not null default '';`); err != nil {
-			return err
-		}
-	}
-	if _, err := transaction.Exec(`UPDATE metrics SET host = ? WHERE host = '';`, hostname); err != nil {
-		return err
-	}
-
-	statements := []struct {
-		query string
-		args  []interface{}
-	}{
-		{`INSERT OR IGNORE INTO metric_series(host, probe, tags) SELECT DISTINCT host, probe, tags FROM metrics;`, nil},
-		{`INSERT OR IGNORE INTO metric_points(series, at, value)
-		  SELECT s.id, m.at, m.value FROM metrics m
-		  JOIN metric_series s ON s.host = m.host AND s.probe = m.probe AND s.tags = m.tags
-		  WHERE m.at >= ?;`, []interface{}{time.Now().Unix() - metricsRawRetentionSeconds()}},
-		{`INSERT OR IGNORE INTO metric_rollups(series, at, count, sum, min, max)
-		  SELECT s.id, (m.at / ?) * ?, count(*), sum(m.value), min(m.value), max(m.value) FROM metrics m
-		  JOIN metric_series s ON s.host = m.host AND s.probe = m.probe AND s.tags = m.tags
-		  GROUP BY s.id, (m.at / ?) * ?;`, []interface{}{metricsRollupStep, metricsRollupStep, metricsRollupStep, metricsRollupStep}},
-		{`DROP TABLE metrics;`, nil},
-	}
-
 	for _, statement := range statements {
 		if _, err := transaction.Exec(statement.query, statement.args...); err != nil {
 			return err
 		}
 	}
 
-	if err := transaction.Commit(); err != nil {
-		return err
-	}
+	return transaction.Commit()
+}
 
-	log.Printf("Metrics : moved in %s, the space freed is reused rather than given back", time.Since(started).Round(time.Millisecond))
+func withDatabaseLock(do func() error) error {
+	LocalWigo.sqlLiteLock.Lock()
+	defer LocalWigo.sqlLiteLock.Unlock()
 
-	return nil
+	return do()
 }
 
 func tableHasColumn(db *sql.DB, table string, column string) (bool, error) {

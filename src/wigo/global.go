@@ -250,10 +250,6 @@ Options:
 		log.Fatalf("Fail to create table in sqlite database : %s\n", err)
 	}
 
-	if err = migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname()); err != nil {
-		log.Fatalf("Fail to migrate the metrics table : %s\n", err)
-	}
-
 	_, err = LocalWigo.sqlLiteConn.Exec(createStatusChangesTable)
 	if err != nil {
 		log.Fatalf("Fail to create table in sqlite database : %s\n", err)

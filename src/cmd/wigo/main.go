@@ -84,6 +84,7 @@ func main() {
 
 	// Drops what has aged out of the metrics history
 	wigo.StartMetricsRetention()
+	wigo.StartLegacyMetricsMigration()
 	wigo.StartStatusHistoryRetention()
 
 	if config.Http.Enabled {
