@@ -623,7 +623,7 @@ A probe reports a load average, a disk usage, a queue length, and until now all 
 
 It is now written to the SQLite that is already there, bounded by `MetricsRetentionDays` (7 by default, `0` to keep none). Points are kept raw for two days and folded into 5 minute rollups (average, min, max) for the whole retention. A week of a machine reporting 400 series, `iostat` included, is around **25 MB**, and reading a week of its 374 `iostat` series back takes under a second.
 
-The database runs in WAL mode, so a graph being read never holds up the probes and pushes being written. A database from 1.1.0 or before is moved to this storage once, at startup: about 10 seconds for 3 million points.
+The database runs in WAL mode, so a graph being read never holds up the probes and pushes being written. A database from 1.1.0 or before is moved to this storage in the background after startup, newest points first, so graphs fill in as it goes: about 13 seconds for 3 million points. A restart resumes where it stopped.
 
 | Endpoint | |
 |---|---|

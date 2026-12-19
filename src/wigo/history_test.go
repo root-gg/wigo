@@ -339,7 +339,7 @@ func TestALegacyMetricsTableIsMigrated(t *testing.T) {
 		}
 	}
 
-	if err := migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname()); err != nil {
+	if err := migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname(), 1); err != nil {
 		t.Fatalf("The migration failed : %s", err)
 	}
 
@@ -373,7 +373,7 @@ func TestALegacyMetricsTableIsMigrated(t *testing.T) {
 	}
 
 	// It runs at every startup
-	if err := migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname()); err != nil {
+	if err := migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname(), 1); err != nil {
 		t.Errorf("Running it again failed : %s", err)
 	}
 }
@@ -390,7 +390,7 @@ func TestALegacyTableWithoutHostIsAttributedToThisHost(t *testing.T) {
 		t.Fatalf("Unexpected error : %s", err)
 	}
 
-	if err := migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname()); err != nil {
+	if err := migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname(), 1); err != nil {
 		t.Fatalf("The migration failed : %s", err)
 	}
 
@@ -400,6 +400,74 @@ func TestALegacyTableWithoutHostIsAttributedToThisHost(t *testing.T) {
 	}
 	if len(series) != 1 || len(series[0].Points) != 1 || series[0].Points[0].Value != 7 {
 		t.Errorf("Got %+v, expected the old row attributed to this host", series)
+	}
+}
+
+// A bucket can straddle two batches : its rollup is added to, not overwritten.
+// A restart resumes where it stopped, without counting a row twice.
+func TestTheLegacyMigrationResumesAndAddsUpItsRollups(t *testing.T) {
+	setupHistoryTest(t)
+
+	bucket := (time.Now().Unix()/metricsRollupStep)*metricsRollupStep - 2*metricsRollupStep
+	createLegacyMetrics(t, true)
+	for i, value := range []float64{10, 20, 30} {
+		if _, err := LocalWigo.sqlLiteConn.Exec(
+			`INSERT INTO metrics(host,probe,tags,value,at) VALUES(?,'load','',?,?);`,
+			LocalWigo.GetHostname(), value, bucket+int64(i)*60); err != nil {
+			t.Fatalf("Unexpected error : %s", err)
+		}
+	}
+
+	// The newest row only, then a restart
+	if err := withDatabaseLock(func() error {
+		return moveLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname(), 2, 3)
+	}); err != nil {
+		t.Fatalf("Unexpected error : %s", err)
+	}
+	if err := migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname(), 1); err != nil {
+		t.Fatalf("The migration failed : %s", err)
+	}
+
+	var count int
+	var sum, low, high float64
+	if err := LocalWigo.sqlLiteConn.QueryRow(`SELECT count, sum, min, max FROM metric_rollups;`).Scan(&count, &sum, &low, &high); err != nil {
+		t.Fatalf("Unexpected error : %s", err)
+	}
+	if count != 3 || sum != 60 || low != 10 || high != 30 {
+		t.Errorf("Got count %d, sum %v, min %v, max %v, expected 3, 60, 10, 30", count, sum, low, high)
+	}
+	if rows := countMetricRows(t, LocalWigo.GetHostname(), "load"); rows != 3 {
+		t.Errorf("Got %d raw points, expected 3", rows)
+	}
+}
+
+// Starting must not wait for the legacy rows : 37 M of them kept the HTTP server
+// down for minutes. Reads answer meanwhile, from what is already moved.
+func TestReadsAnswerDuringTheLegacyMigration(t *testing.T) {
+	setupHistoryTest(t)
+
+	now := time.Now().Unix()
+	createLegacyMetrics(t, true)
+	if _, err := LocalWigo.sqlLiteConn.Exec(
+		`INSERT INTO metrics(host,probe,tags,value,at) VALUES(?,'load','',1,?);`, LocalWigo.GetHostname(), now-60); err != nil {
+		t.Fatalf("Unexpected error : %s", err)
+	}
+
+	// The migration waits on the lock, as it would behind a long write
+	LocalWigo.sqlLiteLock.Lock()
+	done := make(chan error, 1)
+	go func() { done <- migrateLegacyMetrics(LocalWigo.sqlLiteConn, LocalWigo.GetHostname(), 1) }()
+
+	if _, err := ProbeMetrics("load", now-3600, now, 300); err != nil {
+		t.Errorf("Unexpected error : %s", err)
+	}
+	LocalWigo.sqlLiteLock.Unlock()
+
+	if err := <-done; err != nil {
+		t.Fatalf("The migration failed : %s", err)
+	}
+	if series, err := ProbeMetrics("load", now-3600, now, 300); err != nil || len(series) != 1 {
+		t.Errorf("Got %+v (%v), expected the moved point", series, err)
 	}
 }
 
