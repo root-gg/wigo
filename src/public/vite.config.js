@@ -35,19 +35,6 @@ export default defineConfig({
     assetsDir: "assets",
     emptyOutDir: true,
   },
-  css: {
-    preprocessorOptions: {
-      scss: {
-        silenceDeprecations: [
-          "import",
-          "color-functions",
-          "global-builtin",
-          "legacy-js-api",
-          "if-function",
-        ],
-      },
-    },
-  },
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),

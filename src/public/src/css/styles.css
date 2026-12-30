@@ -1,4 +1,4 @@
-@import "bootstrap/scss/bootstrap";
+@import "bootstrap/dist/css/bootstrap.css";
 
 :root {
   --navbar-block-height: 3.5rem; /* same height for the navbar and the arrow bar of the sidebar */
@@ -42,31 +42,72 @@
  * that keep the same hue coding.
  */
 [data-bs-theme="dark"] {
-  @each $name, $bg,
-    $fg
-      in (
-        (success, #133929, #a3cfbb),
-        (info, #032830, #9eeaf9),
-        (warning, #332701, #ffda6a),
-        (danger, #341316, #ea868f),
-        (primary, #031633, #6ea8fe),
-        (dark, #2b3035, #dee2e6)
-      )
-  {
-    .table-#{$name} {
-      --bs-table-color: #{$fg};
-      --bs-table-bg: #{$bg};
-      --bs-table-border-color: #{mix($fg, $bg, 20%)};
-      --bs-table-striped-color: #{$fg};
-      --bs-table-striped-bg: #{mix($fg, $bg, 5%)};
-      --bs-table-active-color: #{$fg};
-      --bs-table-active-bg: #{mix($fg, $bg, 12%)};
-      --bs-table-hover-color: #{$fg};
-      --bs-table-hover-bg: #{mix($fg, $bg, 10%)};
+  .table-success {
+    --bs-table-color: #a3cfbb;
+    --bs-table-bg: #133929;
+    --bs-table-border-color: #305746;
+    --bs-table-striped-bg: #1a4130;
+    --bs-table-active-bg: #244b3b;
+    --bs-table-hover-bg: #214838;
+  }
 
-      color: var(--bs-table-color);
-      border-color: var(--bs-table-border-color);
-    }
+  .table-info {
+    --bs-table-color: #9eeaf9;
+    --bs-table-bg: #032830;
+    --bs-table-border-color: #224f58;
+    --bs-table-striped-bg: #0b323a;
+    --bs-table-active-bg: #163f48;
+    --bs-table-hover-bg: #133b44;
+  }
+
+  .table-warning {
+    --bs-table-color: #ffda6a;
+    --bs-table-bg: #332701;
+    --bs-table-border-color: #5c4b16;
+    --bs-table-striped-bg: #3d3006;
+    --bs-table-active-bg: #4b3c0e;
+    --bs-table-hover-bg: #47390c;
+  }
+
+  .table-danger {
+    --bs-table-color: #ea868f;
+    --bs-table-bg: #341316;
+    --bs-table-border-color: #582a2e;
+    --bs-table-striped-bg: #3d191c;
+    --bs-table-active-bg: #4a2125;
+    --bs-table-hover-bg: #461f22;
+  }
+
+  .table-primary {
+    --bs-table-color: #6ea8fe;
+    --bs-table-bg: #031633;
+    --bs-table-border-color: #18335c;
+    --bs-table-striped-bg: #081d3d;
+    --bs-table-active-bg: #10284b;
+    --bs-table-hover-bg: #0e2547;
+  }
+
+  .table-dark {
+    --bs-table-color: #dee2e6;
+    --bs-table-bg: #2b3035;
+    --bs-table-border-color: #4f5458;
+    --bs-table-striped-bg: #34393e;
+    --bs-table-active-bg: #40454a;
+    --bs-table-hover-bg: #3d4247;
+  }
+
+  .table-success,
+  .table-info,
+  .table-warning,
+  .table-danger,
+  .table-primary,
+  .table-dark {
+    --bs-table-striped-color: var(--bs-table-color);
+    --bs-table-active-color: var(--bs-table-color);
+    --bs-table-hover-color: var(--bs-table-color);
+
+    color: var(--bs-table-color);
+    border-color: var(--bs-table-border-color);
   }
 }
 
