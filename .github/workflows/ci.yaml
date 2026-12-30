@@ -57,10 +57,10 @@ jobs:
       # Built on every run so a broken Dockerfile is caught by the PR that
       # breaks it, not by the release three weeks later. Only pushed on master.
       - name: "Setting up buildx"
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: "Building the container image"
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: "."
           file: "build/docker/Dockerfile"
