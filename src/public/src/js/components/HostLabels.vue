@@ -10,8 +10,10 @@
       :to="{ path: '/', query: { labels: `${label.key}=${label.value}` } }"
       :title="`Show every host with ${label.key}=${label.value}`"
     >
-      <span class="opacity-75">{{ label.key }}</span
-      >=<span class="fw-semibold">{{ label.value }}</span>
+      <span class="opacity-75">{{ label.key }}</span>=<span
+        class="fw-semibold"
+        >{{ label.value }}</span
+      >
     </router-link>
   </div>
 </template>

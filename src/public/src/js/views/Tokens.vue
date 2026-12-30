@@ -24,8 +24,8 @@
       <div>
         <div>Nothing guards this wigo.</div>
         <small class="text-body-secondary">
-          Anonymous callers are operators, so its API is open to anyone who
-          can reach it. Set <code>Login</code> and <code>Password</code>, or
+          Anonymous callers are operators, so its API is open to anyone who can
+          reach it. Set <code>Login</code> and <code>Password</code>, or
           <code>AnonymousRole</code> to <code>"none"</code>, in the
           <code>[Http]</code> section before minting a token, or the token
           protects nothing.
