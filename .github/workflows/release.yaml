@@ -95,15 +95,15 @@ jobs:
       # debian package covers that case.
       - name: "Setting up qemu"
         if: steps.version.outputs.release == 'true'
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: "Setting up buildx"
         if: steps.version.outputs.release == 'true'
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: "Logging in to the registry"
         if: steps.version.outputs.release == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: "ghcr.io"
           username: ${{ github.actor }}
@@ -111,7 +111,7 @@ jobs:
 
       - name: "Publishing the container image"
         if: steps.version.outputs.release == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: "."
           file: "build/docker/Dockerfile"
