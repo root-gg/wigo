@@ -1,6 +1,7 @@
 package wigo
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -26,6 +27,13 @@ func addProbe(t *testing.T, name string, status int) {
 	result := NewProbeResult(name, status, 0, name+" message", "")
 	result.SetHost(LocalWigo.GetLocalHost())
 	LocalWigo.GetLocalHost().Probes.Set(name, result)
+}
+
+// The end of a window is excluded, so 00:00 to 23:59 misses the last minute.
+func setQuietHoursAroundNow() {
+	hour := time.Now().Hour()
+	LocalWigo.config.Notifications.QuietHoursFrom = fmt.Sprintf("%02d:00", hour)
+	LocalWigo.config.Notifications.QuietHoursTo = fmt.Sprintf("%02d:00", (hour+2)%24)
 }
 
 func drainNotifications() []INotification {
@@ -121,9 +129,7 @@ func TestQuietHoursDelayRatherThanDrop(t *testing.T) {
 	setupRenotifyTest(t)
 	addProbe(t, "check_load", 300)
 
-	// A window covering the whole day, so the test does not depend on the clock
-	LocalWigo.config.Notifications.QuietHoursFrom = "00:00"
-	LocalWigo.config.Notifications.QuietHoursTo = "23:59"
+	setQuietHoursAroundNow()
 
 	SendNotification(NewNotificationFromMessageForHost("broken", "test-host", "databases").SetStatus(300))
 
@@ -147,8 +153,7 @@ func TestQuietHoursDelayRatherThanDrop(t *testing.T) {
 // Some things are worth being woken for, and the operator says which.
 func TestQuietHoursLetTheWorstThrough(t *testing.T) {
 	setupRenotifyTest(t)
-	LocalWigo.config.Notifications.QuietHoursFrom = "00:00"
-	LocalWigo.config.Notifications.QuietHoursTo = "23:59"
+	setQuietHoursAroundNow()
 	LocalWigo.config.Notifications.QuietHoursMinLevelToSend = 500
 
 	SendNotification(NewNotificationFromMessageForHost("bad", "test-host", "databases").SetStatus(300))
