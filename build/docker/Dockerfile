@@ -31,7 +31,7 @@ RUN CGO_ENABLED=0 go build \
         -o /out/wigocli ./src/cmd/wigocli
 
 
-FROM node:24-trixie-slim AS frontend
+FROM node:26-trixie-slim AS frontend
 
 # The vite build writes to ../../../public, so the tree has to keep its shape
 WORKDIR /src/src/public
