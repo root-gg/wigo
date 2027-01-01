@@ -18,7 +18,7 @@ import (
 	"github.com/Masterminds/squirrel"
 	"github.com/docopt/docopt-go"
 	"github.com/fatih/color"
-	uuid "github.com/nu7hatch/gouuid"
+	"github.com/google/uuid"
 	"github.com/root-gg/gopentsdb"
 	_ "modernc.org/sqlite"
 )
@@ -44,7 +44,7 @@ type Wigo struct {
 	gopentsdb          *gopentsdb.OpenTsdb
 	disabledProbes     map[string]bool
 	disabledProbesLock *sync.RWMutex
-	uuidObj            *uuid.UUID
+	uuidObj            uuid.UUID
 	sqlLiteConn        *sql.DB
 	sqlLiteLock        *sync.Mutex
 
@@ -77,7 +77,7 @@ func NewWigo(config *Config) (this *Wigo, err error) {
 		}
 	} else {
 		// Create UUID
-		this.uuidObj, err = uuid.NewV4()
+		this.uuidObj, err = uuid.NewRandom()
 		if err != nil {
 			log.Fatalf("Failed to create uuid : %s", err)
 		} else {
