@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"syscall"
@@ -22,7 +23,7 @@ import (
 
 	"github.com/root-gg/wigo/src/wigo"
 
-	"github.com/howeyc/fsnotify"
+	"github.com/fsnotify/fsnotify"
 )
 
 func main() {
@@ -124,13 +125,15 @@ func threadWatch(ci chan wigo.Event) {
 
 	// Vars
 	probeDirectories := make([]string, 0)
+	// Cleaned like fsnotify does, so its events name the directories the same way
+	probesDirectory := filepath.Clean(wigo.GetLocalWigo().GetConfig().Global.ProbesDirectory)
 
 	// First list
 	probeDirectories, err := wigo.ListProbesDirectories()
 
 	// Send
 	for _, dir := range probeDirectories {
-		ci <- wigo.Event{Type: wigo.ADDDIRECTORY, Value: wigo.GetLocalWigo().GetConfig().Global.ProbesDirectory + "/" + dir}
+		ci <- wigo.Event{Type: wigo.ADDDIRECTORY, Value: probesDirectory + "/" + dir}
 	}
 
 	// Init inotify
@@ -141,7 +144,7 @@ func threadWatch(ci chan wigo.Event) {
 	}
 
 	// Create a watcher on checks directory
-	err = watcherNew.Watch(wigo.GetLocalWigo().GetConfig().Global.ProbesDirectory)
+	err = watcherNew.Add(probesDirectory)
 	if err != nil {
 		log.Fatal(err)
 		return
@@ -151,24 +154,27 @@ func threadWatch(ci chan wigo.Event) {
 	for {
 		select {
 
-		case ev := <-watcherNew.Event:
+		case ev := <-watcherNew.Events:
 
-			if ev.IsCreate() {
+			if ev.Has(fsnotify.Create) {
 				fileInfo, err := os.Stat(ev.Name)
 				if err != nil {
 					log.Printf("Error stating %s : %s", ev.Name, err)
-					return
+					continue
 				}
 
 				if fileInfo.IsDir() {
 					ci <- wigo.Event{Type: wigo.ADDDIRECTORY, Value: ev.Name}
 				}
 
-			} else if ev.IsDelete() {
+			} else if ev.Has(fsnotify.Remove) {
 				ci <- wigo.Event{Type: wigo.REMOVEDIRECTORY, Value: ev.Name}
-			} else if ev.IsRename() {
+			} else if ev.Has(fsnotify.Rename) {
 				ci <- wigo.Event{Type: wigo.REMOVEDIRECTORY, Value: ev.Name}
 			}
+
+		case err := <-watcherNew.Errors:
+			log.Printf("Error watching %s : %s", probesDirectory, err)
 		}
 	}
 }

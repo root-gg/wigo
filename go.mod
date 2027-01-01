@@ -22,7 +22,7 @@ require (
 	github.com/Masterminds/squirrel v1.5.4
 	github.com/docopt/docopt-go v0.0.0-20180111231733-ee0de3bc6815
 	github.com/fatih/color v1.19.0
-	github.com/howeyc/fsnotify v0.9.0
+	github.com/fsnotify/fsnotify v1.10.1
 	github.com/nu7hatch/gouuid v0.0.0-20131221200532-179d4d0c4d8d
 	github.com/orcaman/concurrent-map v1.0.0
 	github.com/root-gg/gopentsdb v0.0.0-20150818092623-8733e50b82e2
