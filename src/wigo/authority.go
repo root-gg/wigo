@@ -21,7 +21,7 @@ import (
 
 	"fmt"
 
-	uuid "github.com/nu7hatch/gouuid"
+	"github.com/google/uuid"
 )
 
 // The Authority is responsible to handle the security
@@ -94,9 +94,18 @@ func NewAuthority(config *PushServerConfig) (this *Authority) {
 
 const maxClientHostnameLength = 253
 
+// uuid.Parse takes any version, the nil uuid included
+func parseClientUuid(clientUuid string) (parsed uuid.UUID, err error) {
+	parsed, err = uuid.Parse(clientUuid)
+	if err == nil && (parsed.Version() < 1 || parsed.Version() > 5) {
+		err = errors.New("unsupported uuid version")
+	}
+	return
+}
+
 // A uuid as clients generate it : the only thing the server key ever signs
 func validClientUuid(clientUuid string) bool {
-	parsed, err := uuid.ParseHex(clientUuid)
+	parsed, err := parseClientUuid(clientUuid)
 	return err == nil && parsed.String() == clientUuid
 }
 
@@ -317,7 +326,7 @@ func (this *Authority) LoadAllowedList() (err error) {
 		}
 
 		// Verify the uuid validity
-		uuid, err := uuid.ParseHex(result[1])
+		uuid, err := parseClientUuid(result[1])
 		if err != nil {
 			log.Printf("Authority : Ignoring allowed client with an invalid uuid %s : %s", result[1], err)
 			continue
@@ -471,7 +480,7 @@ func (this *Authority) VerifyUuidSignature(uuid string, uuidSignature []byte) (e
 
 // Generate a token to use as a proof of identity for all subsequent requests
 func (this *Authority) GetToken(clientUuid string) (token string, err error) {
-	if t, err := uuid.NewV4(); err == nil {
+	if t, err := uuid.NewRandom(); err == nil {
 		token = t.String()
 		this.lock.Lock()
 		for t, u := range this.Tokens {
